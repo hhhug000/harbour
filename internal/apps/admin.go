@@ -89,12 +89,13 @@ func (s *Service) OrderNodes(ctx context.Context, ids []string) error {
 }
 
 func (s *Service) DeleteNode(ctx context.Context, id string) error {
-	// Old steps and instances are history; a server that apps use stays.
+	// Old steps and instances are history; a server that apps use stays. Apps
+	// being deleted do not count, or a dead server would keep them forever.
 	return apperr.FromDB(pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		var busy bool
 		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS (SELECT 1 FROM app_nodes WHERE node_id::text = $1)
-			    OR EXISTS (SELECT 1 FROM app_instances WHERE node_id::text = $1 AND state IN ('live','retired'))`, id).Scan(&busy); err != nil {
+			SELECT EXISTS (SELECT 1 FROM app_nodes JOIN apps a ON a.id = app_id WHERE node_id::text = $1 AND a.deleting_at IS NULL)
+			    OR EXISTS (SELECT 1 FROM app_instances JOIN apps a ON a.id = app_id WHERE node_id::text = $1 AND state IN ('live','retired') AND a.deleting_at IS NULL)`, id).Scan(&busy); err != nil {
 			return err
 		}
 		if busy {
@@ -102,6 +103,7 @@ func (s *Service) DeleteNode(ctx context.Context, id string) error {
 		}
 		for _, q := range []string{
 			`DELETE FROM app_instances WHERE node_id::text = $1`,
+			`DELETE FROM app_nodes WHERE node_id::text = $1`,
 			`UPDATE deployment_steps SET node_id = NULL WHERE node_id::text = $1 AND state NOT IN ('pending','ready','running')`,
 		} {
 			if _, err := tx.Exec(ctx, q, id); err != nil {

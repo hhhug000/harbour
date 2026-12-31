@@ -70,10 +70,10 @@ function ProjectCard({ app: a, mine }: { app: App; mine: boolean }) {
       </div>
       <p className="flex min-w-0 items-center gap-2 text-sm">
         <Source className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-        <span className="truncate">{a.last ? sourceLabel(a.last) : "Not deployed yet"}</span>
+        <span className="truncate">{a.deleting ? "Being removed from its servers" : a.last ? sourceLabel(a.last) : "Not deployed yet"}</span>
       </p>
       <div className="flex items-center justify-between gap-3 text-sm text-muted-foreground">
-        <Status value={a.deleting ? "queued" : a.last?.status} />
+        <Status value={a.deleting ? "deleting" : a.last?.status} />
         <span className="truncate">{mine ? a.last && ago(a.last.createdAt) : a.owner}</span>
       </div>
     </li>

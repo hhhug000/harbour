@@ -118,7 +118,7 @@ func parse(in Settings) (*Current, error) {
 		between("health timeout", m.HealthTimeout, 1, 1800),
 		between("log size", m.LogMB, 3, 10_240),
 		between("fewest copies", z.MinCopies, 1, 100),
-		between("most copies", z.MaxCopies, 1, 100),
+		between("most copies", z.MaxCopies, 0, 100),
 		between("highest memory limit", z.MaxMemoryMB, 16, 1<<20),
 		between("highest CPU limit", z.MaxCPUMillis, 10, 256_000),
 		between("CPU percentage", z.CPUPercent, 10, 100),
@@ -129,7 +129,7 @@ func parse(in Settings) (*Current, error) {
 		return nil, err
 	}
 
-	if z.MinCopies > z.MaxCopies {
+	if z.MaxCopies > 0 && z.MinCopies > z.MaxCopies {
 		return nil, errors.New("the fewest copies cannot be more than the most copies")
 	}
 

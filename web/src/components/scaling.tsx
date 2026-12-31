@@ -22,23 +22,15 @@ function Meter({ label, used, limit, text }: { label: string; used: number | nul
   )
 }
 
-/** The running copies of a project, what they use, and what scaling did. */
+/** What a project uses now and, for administrators, what scaling did. */
 export function Scaling({ app }: { app: string }) {
   const scale = useQuery({ queryKey: ["scale", app], queryFn: () => api<Scale>("GET", `/apps/${app}/scale`), refetchInterval: 5000 })
   const s = scale.data
   if (!s) return <ErrorText error={scale.error} />
-  const latest = s.events[0]
-  const range = s.minCopies === s.maxCopies ? `${s.maxCopies} ${s.maxCopies === 1 ? "copy" : "copies"}` : `${s.minCopies} to ${s.maxCopies} copies`
+  const latest = s.events?.[0]
   return (
     <Card>
-      <CardHeader
-        title="Copies"
-        description={
-          s.enabled
-            ? `Harbour runs ${range}, each with up to ${s.maxMemoryMb} MB and ${cores(s.maxCpuMillis)} CPU cores, depending on how busy the project is.`
-            : `Harbour runs ${range}. Automatic scaling is off.`
-        }
-      />
+      <CardHeader title="Usage" />
       {s.copies.length === 0 && <p className="px-6 pt-2 pb-5 text-sm text-muted-foreground">Not running.</p>}
       <ul className={`mt-5 ${list}`}>
         {s.copies.map((c) => (
@@ -59,7 +51,7 @@ export function Scaling({ app }: { app: string }) {
               Last change {ago(latest.createdAt)}: <span className="text-foreground">{latest.reason}</span>
             </summary>
             <ul className="mt-3 space-y-2">
-              {s.events.map((e) => (
+              {s.events?.map((e) => (
                 <li key={e.id} className="flex flex-wrap gap-x-4 gap-y-1">
                   <span className="w-24 shrink-0" title={when(e.createdAt)}>
                     {ago(e.createdAt)}

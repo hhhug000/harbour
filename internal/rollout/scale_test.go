@@ -110,3 +110,27 @@ func TestAttention(t *testing.T) {
 	at(140, false, 140) // the database was away
 	at(145, true, 140)
 }
+
+func TestBounds(t *testing.T) {
+	n := func(v int) *int { return &v }
+	for _, c := range []struct {
+		name      string
+		z         settings.Scaling
+		multi     bool
+		low, high *int
+		servers   int
+		lo, hi    int
+	}{
+		{"one per server", settings.Scaling{MinCopies: 1}, true, nil, nil, 5, 1, 5},
+		{"no server yet", settings.Scaling{MinCopies: 1}, true, nil, nil, 0, 1, 1},
+		{"a fixed limit", settings.Scaling{MinCopies: 1, MaxCopies: 4}, true, nil, nil, 2, 1, 4},
+		{"more wanted than there are servers", settings.Scaling{MinCopies: 2}, true, nil, nil, 1, 2, 2},
+		{"a project's own limits", settings.Scaling{MinCopies: 2}, true, nil, n(1), 5, 1, 1},
+		{"a project's own minimum", settings.Scaling{MinCopies: 1}, true, n(3), nil, 2, 3, 3},
+		{"only one allowed", settings.Scaling{MinCopies: 2, MaxCopies: 9}, false, n(3), nil, 5, 1, 1},
+	} {
+		if lo, hi := bounds(c.z, c.multi, c.low, c.high, c.servers); lo != c.lo || hi != c.hi {
+			t.Errorf("%s: %d to %d, want %d to %d", c.name, lo, hi, c.lo, c.hi)
+		}
+	}
+}

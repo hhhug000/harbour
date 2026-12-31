@@ -95,7 +95,7 @@ export function Overview() {
       >
         {a.name}
       </PageTitle>
-      {a.deleting && <p className="text-sm text-muted-foreground">This project is being deleted.</p>}
+      {a.deleting && <p className="text-sm text-muted-foreground">This project is being deleted in the background. If one of its servers is offline, Harbour finishes when it is back.</p>}
       <Card>
         <CardHeader title="Production" />
         <dl className="grid gap-x-8 gap-y-5 px-6 py-5 text-sm sm:grid-cols-2 lg:grid-cols-3">
@@ -254,7 +254,11 @@ function EditSettings({ app }: { app: App }) {
     () => api("PUT", `/apps/${app.id}`, { ...value, gitToken: token }),
     () => setToken(null),
   )
-  const remove = useAction(() => api<{ id: string }>("DELETE", `/apps/${app.id}`), useFollow(app.id))
+  const navigate = useNavigate()
+  const remove = useAction(
+    () => api("DELETE", `/apps/${app.id}`),
+    () => navigate("/"),
+  )
   return (
     <div className="flex max-w-4xl flex-col gap-6">
       <PageTitle description="Changes apply from the next deployment.">Settings</PageTitle>
@@ -273,20 +277,20 @@ function EditSettings({ app }: { app: App }) {
         </div>
       </form>
       <Card className="border-destructive/40">
-        <CardHeader title="Delete project" description="Stops it everywhere and removes its deployments, variables and settings." />
+        <CardHeader title="Delete project" description="Stops it everywhere and removes its deployments, variables and settings. This happens in the background." />
         <CardFooter className="mt-5">
           <ErrorText error={remove.error} />
           <Confirm
             className="ml-auto"
             variant="destructive"
             size="sm"
-            disabled={remove.isPending}
+            disabled={remove.isPending || app.deleting}
             title={`Delete ${app.name}?`}
             text="The project goes offline and cannot be recovered."
             action="Delete project"
             onConfirm={() => remove.mutate()}
           >
-            {app.deleting ? "Try deleting again" : "Delete project"}
+            {app.deleting ? "Deleting…" : "Delete project"}
           </Confirm>
         </CardFooter>
       </Card>

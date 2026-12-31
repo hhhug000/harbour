@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hhhug000/harbour/internal/settings"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -27,13 +28,16 @@ func (e *Engine) lostAfter() time.Duration {
 	return max(20*time.Second, time.Duration(e.config().Rollout.OfflineSeconds)*time.Second)
 }
 
-// bounds returns the fewest and most copies of an app.
-func (e *Engine) bounds(multi bool, low, high *int) (int, int) {
+// bounds returns the fewest and most copies of an app that may use this many
+// servers. Without a limit of its own, it gets one copy per server.
+func bounds(z settings.Scaling, multi bool, low, high *int, servers int) (int, int) {
 	if !multi {
 		return 1, 1
 	}
-	z := e.config().Scaling
 	lo, hi := z.MinCopies, z.MaxCopies
+	if hi == 0 {
+		hi = max(1, servers)
+	}
 	if high != nil {
 		hi = *high
 		lo = min(lo, hi)
@@ -42,6 +46,16 @@ func (e *Engine) bounds(multi bool, low, high *int) (int, int) {
 		lo = *low
 	}
 	return lo, max(lo, hi)
+}
+
+// servers counts the servers an app may use, including any that are offline
+// for now: the number of copies must not follow every outage.
+func servers(ctx context.Context, tx pgx.Tx, appID string) (n int, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT CASE WHEN EXISTS (SELECT 1 FROM app_nodes WHERE app_id = $1)
+		  THEN (SELECT count(*) FROM app_nodes WHERE app_id = $1)
+		  ELSE (SELECT count(*) FROM nodes WHERE accepts_apps AND disabled_at IS NULL) END`, appID).Scan(&n)
+	return n, err
 }
 
 // copyRow is a live copy of an app.
@@ -106,7 +120,11 @@ func (e *Engine) arrange(ctx context.Context, tx pgx.Tx, d *deployment) error {
 	if err != nil {
 		return err
 	}
-	lo, hi := e.bounds(multi, low, high)
+	count, err := servers(ctx, tx, d.appID)
+	if err != nil {
+		return err
+	}
+	lo, hi := bounds(z, multi, low, high, count)
 	d.s.NodeIDs = place(list, nil, min(max(live, lo), hi), d.s.MemoryMB, false)
 	return nil
 }
@@ -222,7 +240,8 @@ func (a *attention) check(now time.Time, ok bool) {
 	a.last = now
 }
 
-// scale keeps every app at the size it needs until ctx ends.
+// scale keeps every app at the size it needs, and finishes deletions, until
+// ctx ends.
 func (e *Engine) scale(ctx context.Context) {
 	var watching attention
 	for {
@@ -243,6 +262,9 @@ func (e *Engine) scale(ctx context.Context) {
 				slog.Error("cannot look for apps to scale", "error", err)
 			}
 			continue
+		}
+		if err := e.resumeDeletes(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("cannot resume a deletion", "error", err)
 		}
 		for _, id := range ids {
 			err := pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) error { return e.scaleApp(ctx, tx, id, watching.since) })
@@ -336,7 +358,11 @@ func (e *Engine) scaleApp(ctx context.Context, tx pgx.Tx, appID string, watching
 	}
 
 	p := e.config().Scaling
-	lo, hi := e.bounds(multi, low, high)
+	count, err := servers(ctx, tx, appID)
+	if err != nil {
+		return err
+	}
+	lo, hi := bounds(p, multi, low, high, count)
 	sit := situation{
 		now:         size{current.Copies, current.MemoryMB, min(current.CPUMillis, cores)},
 		base:        size{lo, s.BaseMemoryMB, min(s.BaseCPUMillis, cores)},
@@ -412,13 +438,8 @@ func (e *Engine) enqueueScale(ctx context.Context, tx pgx.Tx, appID, versionID s
 
 // Scale is what the dashboard shows about an app's size.
 type Scale struct {
-	Enabled      bool         `json:"enabled"`
-	MinCopies    int          `json:"minCopies"`
-	MaxCopies    int          `json:"maxCopies"`
-	MaxMemoryMB  int64        `json:"maxMemoryMb"`
-	MaxCPUMillis int64        `json:"maxCpuMillis"`
-	Copies       []Copy       `json:"copies"`
-	Events       []ScaleEvent `json:"events"` // newest first
+	Copies []Copy       `json:"copies"`
+	Events []ScaleEvent `json:"events,omitempty"` // for administrators, newest first
 }
 
 type Copy struct {
@@ -440,15 +461,8 @@ type ScaleEvent struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
-func (e *Engine) Scale(ctx context.Context, appID string) (Scale, error) {
-	z := e.config().Scaling
-	v := Scale{Enabled: z.Enabled, MaxMemoryMB: int64(z.MaxMemoryMB), MaxCPUMillis: int64(z.MaxCPUMillis), Copies: []Copy{}}
-	var multi bool
-	var low, high *int
-	if err := e.Pool.QueryRow(ctx, `SELECT multi_server, min_copies, max_copies FROM apps WHERE id = $1`, appID).Scan(&multi, &low, &high); err != nil {
-		return v, err
-	}
-	v.MinCopies, v.MaxCopies = e.bounds(multi, low, high)
+func (e *Engine) Scale(ctx context.Context, appID string, admin bool) (Scale, error) {
+	v := Scale{Copies: []Copy{}}
 	live, err := e.copies(ctx, e.Pool, appID)
 	if err != nil {
 		return v, err
@@ -459,7 +473,9 @@ func (e *Engine) Scale(ctx context.Context, appID string) (Scale, error) {
 			out.UsedMemory, out.UsedCPU = &s.memory, &s.cpu
 		}
 		v.Copies = append(v.Copies, out)
-		v.MaxMemoryMB, v.MaxCPUMillis = max(v.MaxMemoryMB, c.MemoryMB), max(v.MaxCPUMillis, c.CPUMillis)
+	}
+	if !admin {
+		return v, nil
 	}
 	rows, err := e.Pool.Query(ctx, `
 		SELECT id, status, coalesce(commit_message, ''), error, created_at FROM deployments

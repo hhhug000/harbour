@@ -249,7 +249,7 @@ function OverrideForm({ app, initial, onSaved }: { app: App; initial: Overrides;
         {app.multiServer && (
           <>
             <NumberField label="Fewest copies" placeholder={String(settings?.scaling.minCopies ?? "")} value={v.minCopies} onChange={(n) => set({ minCopies: number(n) })} />
-            <NumberField label="Most copies" placeholder={String(settings?.scaling.maxCopies ?? "")} value={v.maxCopies} onChange={(n) => set({ maxCopies: number(n) })} />
+            <NumberField label="Most copies" placeholder={String(settings?.scaling.maxCopies || "One per server")} value={v.maxCopies} onChange={(n) => set({ maxCopies: number(n) })} />
           </>
         )}
         <NumberField label="Memory" unit="MB" placeholder={String(settings?.limits.memoryMb ?? "")} value={v.memoryMb} onChange={(n) => set({ memoryMb: number(n) })} />

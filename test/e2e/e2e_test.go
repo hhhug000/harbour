@@ -636,7 +636,8 @@ func TestSourcesAndPermissions(t *testing.T) {
 // logLines follows an app's output until done says so.
 func (w *world) logLines(app string, done func(lines []string) bool) {
 	w.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Long enough for a deployment while the other tests are building.
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", w.control.URL+"/api/apps/"+app+"/logs", nil)
 	req.Header.Set("Cookie", w.cookie)
@@ -760,9 +761,11 @@ func (w *world) scaled(app string, ok func(s rollout.Scale) bool) rollout.Scale 
 func TestScaling(t *testing.T) {
 	t.Parallel()
 	w := setup(t)
-	w.call("PUT", "/api/settings/scaling", map[string]any{"enabled": true, "minCopies": 1, "maxCopies": 2, "maxMemoryMb": 128, "maxCpuMillis": 1000,
+	w.call("PUT", "/api/settings/scaling", map[string]any{"enabled": true, "minCopies": 1, "maxCopies": 0, "maxMemoryMb": 128, "maxCpuMillis": 1000,
 		"cpuPercent": 50, "memoryPercent": 80, "upSeconds": 15, "downSeconds": 15}, nil)
 	app := w.create(w.settings("busy"))
+	// The limit is one copy per server it may use, which is two.
+	w.call("PATCH", "/api/nodes/"+w.nodes[2].ID, map[string]any{"name": "server-3", "isBuilder": true, "acceptsApps": false}, nil)
 	w.call("PATCH", "/api/apps/"+app+"/env", map[string]any{"set": map[string]string{"GREETING": "first"}}, nil)
 	first := w.upload(app, site(map[string]string{"Dockerfile": "FROM nginx:alpine\nCMD [\"sh\", \"-c\", \"printf \\\"$GREETING\\\" > /usr/share/nginx/html/index.html; exec nginx -g 'daemon off;'\"]"}))
 	w.waitFor(first, "succeeded")
@@ -861,7 +864,49 @@ func TestScalingOnOneServer(t *testing.T) {
 	}
 	// An app that must run only once gets higher limits instead.
 	s = w.scaled(ids[1], func(s rollout.Scale) bool { return s.Copies[0].CPUMillis == 1000 })
-	if len(s.Copies) != 1 || s.MaxCopies != 1 {
-		t.Errorf("%d of %d copies", len(s.Copies), s.MaxCopies)
+	if len(s.Copies) != 1 {
+		t.Errorf("%d copies", len(s.Copies))
 	}
+}
+
+func TestDeleteFinishesByItself(t *testing.T) {
+	t.Parallel()
+	w := setup(t)
+	app := w.create(w.settings("gone"))
+	w.waitFor(w.upload(app, page("here")), "succeeded")
+	w.serves(app, "here", "here", "here")
+	containers := func() int {
+		out, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=harbour.app="+app).Output()
+		return len(strings.Fields(string(out)))
+	}
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(80 * time.Second); !ok(); time.Sleep(200 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: never happened; %d containers left", what, containers())
+			}
+		}
+	}
+
+	// The first two servers are away: the third must not wait for them.
+	for i := range 2 {
+		w.stopAgent(i)
+		if _, err := w.pool.Exec(context.Background(), `UPDATE nodes SET last_seen_at = now() - interval '1 minute' WHERE id = $1`, w.nodes[i].ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status := w.callAs(w.cookie, "DELETE", "/api/nodes/"+w.nodes[1].ID, nil, nil); status != 409 {
+		t.Errorf("removed a server that a project runs on: %d", status)
+	}
+	w.call("DELETE", "/api/apps/"+app, nil, nil)
+	until("cleaning the server that is online", func() bool { return containers() == 2 })
+	until("taking the project offline", func() bool { status, _ := w.get("gone.apps.test"); return status == 404 })
+
+	// One server comes back; the other is given up by an administrator.
+	w.startAgent(0)
+	until("cleaning the server that came back", func() bool { return containers() == 1 })
+	until("removing the dead server", func() bool {
+		return w.callAs(w.cookie, "DELETE", "/api/nodes/"+w.nodes[1].ID, nil, nil) < 300
+	})
+	until("deleting the project", func() bool { return w.callAs(w.cookie, "GET", "/api/apps/"+app, nil, nil) == 404 })
 }

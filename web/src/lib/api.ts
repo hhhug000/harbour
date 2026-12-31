@@ -71,11 +71,6 @@ export interface App extends Settings {
 }
 
 export interface Scale {
-  enabled: boolean
-  minCopies: number
-  maxCopies: number
-  maxMemoryMb: number
-  maxCpuMillis: number
   copies: {
     copy: number
     server: string
@@ -86,7 +81,8 @@ export interface Scale {
     usedMemoryMb: number | null
     usedCpuMillis: number | null
   }[]
-  events: { id: string; status: string; reason: string; error: string | null; createdAt: string }[]
+  /** For administrators. */
+  events?: { id: string; status: string; reason: string; error: string | null; createdAt: string }[]
 }
 
 export interface Deployment {

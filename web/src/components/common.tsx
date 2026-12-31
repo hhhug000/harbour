@@ -21,6 +21,7 @@ const statuses: Record<string, [string, Tone]> = {
   running: ["Running", "busy"],
   skipped: ["Skipped", "neutral"],
   done: ["Done", "good"],
+  deleting: ["Deleting", "busy"],
 }
 
 const dots: Record<Tone, string> = {

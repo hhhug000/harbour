@@ -54,7 +54,7 @@ func (h *appHandler) register(r *gin.RouterGroup) {
 	r.GET("/apps/:id/logs", h.logs)
 	r.GET("/apps/:id/scale", func(c *gin.Context) {
 		if a, ok := h.app(c); ok {
-			v, err := h.Rollout.Scale(c.Request.Context(), a.ID)
+			v, err := h.Rollout.Scale(c.Request.Context(), a.ID, currentUser(c).IsAdmin)
 			respond(c, v, err)
 		}
 	})

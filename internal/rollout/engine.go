@@ -310,12 +310,12 @@ func (e *Engine) plan(ctx context.Context, d deployment) error {
 		}
 		if d.kind != "scale" {
 			// Every server with containers to clean up. One that is offline is
-			// cleaned once it is back, unless the app itself is going.
+			// cleaned once it is back; when the app itself is going, it comes last.
 			rows, err := tx.Query(ctx, `
 				SELECT n.id::text FROM nodes n
 				WHERE n.id::text = ANY($2) OR (EXISTS (SELECT 1 FROM app_instances WHERE app_id = $1 AND node_id = n.id)
 				  AND ($3 OR n.last_seen_at > now() - interval '45 seconds'))
-				ORDER BY n.position, n.id`, d.appID, d.s.NodeIDs, d.kind == "teardown")
+				ORDER BY coalesce(n.last_seen_at > now() - interval '45 seconds', false) DESC, n.position, n.id`, d.appID, d.s.NodeIDs, d.kind == "teardown")
 			if err != nil {
 				return err
 			}

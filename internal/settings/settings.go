@@ -93,7 +93,7 @@ type Limits struct {
 type Scaling struct {
 	Enabled       bool `json:"enabled"` // follow the load
 	MinCopies     int  `json:"minCopies"`
-	MaxCopies     int  `json:"maxCopies"`
+	MaxCopies     int  `json:"maxCopies"`   // 0: one per server
 	MaxMemoryMB   int  `json:"maxMemoryMb"` // per copy
 	MaxCPUMillis  int  `json:"maxCpuMillis"`
 	CPUPercent    int  `json:"cpuPercent"` // of the limit, before scaling up
@@ -123,7 +123,7 @@ func FromConfig(c config.Control) Settings {
 			MaxUploadMB: c.MaxUploadBytes >> 20, MaxSourceMB: 1024, MaxSourceFiles: 50_000, AllowPrivate: []string{},
 		},
 		Limits: Limits{MemoryMB: 512, CPUMillis: 1000, PIDs: 512, HealthTimeout: 60, LogMB: 30},
-		Scaling: Scaling{Enabled: true, MinCopies: 1, MaxCopies: 3, MaxMemoryMB: 1024, MaxCPUMillis: 2000,
+		Scaling: Scaling{Enabled: true, MinCopies: 1, MaxMemoryMB: 1024, MaxCPUMillis: 2000,
 			CPUPercent: 75, MemoryPercent: 85, UpSeconds: 60, DownSeconds: 300},
 	}
 	if c.PublicURL != nil {

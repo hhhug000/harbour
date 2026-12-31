@@ -296,7 +296,13 @@ export function ScalingSettings() {
             <CardHeader title="Size" description="Projects that may not run on multiple servers always have one copy; only their limits grow." />
             <CardBody className={two}>
               <NumberField label="Fewest copies" value={v.minCopies} onChange={(minCopies) => set({ minCopies })} hint="With 2, a project keeps answering when a server fails." />
-              <NumberField label="Most copies" value={v.maxCopies} onChange={(maxCopies) => set({ maxCopies })} />
+              <NumberField
+                label="Most copies"
+                placeholder="One per server"
+                value={v.maxCopies || null}
+                onChange={(n) => set({ maxCopies: n || 0 })}
+                hint="Leave empty to grow with the number of servers. A higher number lets copies share a server."
+              />
               <NumberField label="Highest memory limit" unit="MB" value={v.maxMemoryMb} onChange={(maxMemoryMb) => set({ maxMemoryMb })} hint="Per copy." />
               <NumberField label="Highest CPU limit" unit="millicores" value={v.maxCpuMillis} onChange={(maxCpuMillis) => set({ maxCpuMillis })} hint="Per copy. 1000 is one core." />
             </CardBody>

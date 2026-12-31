@@ -83,7 +83,8 @@ Agents report what every copy uses. When a project has been busy for a minute
 (**Admin, Scaling** has all the numbers), Harbour makes one change at a time:
 
 - Short of CPU: another copy, on a server without one if any has room, or else
-  on the same server. At the most copies, a higher CPU limit.
+  on the same server. At the most copies, a higher CPU limit. By default that is
+  one copy per server, so it grows as you add servers.
 - Short of memory: a higher memory limit, then another copy.
 - Its owner allows only one server: always one copy, with higher limits.
 

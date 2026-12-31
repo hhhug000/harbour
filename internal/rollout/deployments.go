@@ -8,6 +8,7 @@ package rollout
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"time"
@@ -84,7 +85,7 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 		return "", apperr.FromDB(err)
 	}
 	s.NodeIDs, s.BaseMemoryMB, s.BaseCPUMillis = []string{}, s.MemoryMB, s.CPUMillis
-	servers, err := candidates(ctx, tx, r.AppID)
+	available, err := candidates(ctx, tx, r.AppID)
 	if err != nil {
 		return "", err
 	}
@@ -92,7 +93,7 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 		if deleting {
 			return "", apperr.Conflict("this app is being deleted")
 		}
-		if len(servers) == 0 {
+		if len(available) == 0 {
 			return "", apperr.Conflict("no server is available for this project; ask an administrator")
 		}
 		// Grants may have been withdrawn since the app was created.
@@ -176,6 +177,28 @@ func (e *Engine) Delete(ctx context.Context, appID string, userID *string) (id s
 		return err
 	})
 	return id, err
+}
+
+const deleteRetry = 30 * time.Second
+
+// resumeDeletes carries on with deletions that a server did not finish, once
+// there is a server that can. Nobody has to watch or repeat them.
+func (e *Engine) resumeDeletes(ctx context.Context) error {
+	rows, err := e.Pool.Query(ctx, `
+		SELECT id::text FROM apps a WHERE deleting_at IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM deployments WHERE app_id = a.id AND (finished_at IS NULL OR finished_at > now() - $1::interval))
+		  AND (NOT EXISTS (SELECT 1 FROM app_instances WHERE app_id = a.id)
+		    OR EXISTS (SELECT 1 FROM app_instances i JOIN nodes n ON n.id = i.node_id WHERE i.app_id = a.id AND n.last_seen_at > now() - interval '45 seconds'))`,
+		deleteRetry)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	for _, id := range ids {
+		_, submitErr := e.Submit(ctx, Request{AppID: id, Kind: "teardown", Trigger: "auto"})
+		err = errors.Join(err, submitErr)
+	}
+	return err
 }
 
 func (e *Engine) Cancel(ctx context.Context, id string) error {
