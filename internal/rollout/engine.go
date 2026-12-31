@@ -596,6 +596,7 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 	}
 	c := e.config()
 	limits := source.Limits{Bytes: c.Builds.MaxSourceMB << 20, Files: c.Builds.MaxSourceFiles}
+	options := source.Options{Folder: d.s.Folder, Dockerfile: d.s.Dockerfile, Start: d.s.StartCommand}
 	var info source.Info
 	if sourceType == "zip" {
 		f, err := os.Open(e.UploadPath(d.id))
@@ -607,7 +608,7 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 		if err != nil {
 			return internal(err)
 		}
-		if info, err = source.PackZip(out, f, st.Size(), d.s.Dockerfile, d.s.ContainerPort, limits); err != nil {
+		if info, err = source.PackZip(out, f, st.Size(), options, limits); err != nil {
 			return err
 		}
 	} else {
@@ -640,12 +641,20 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 		if _, err := e.Pool.Exec(ctx, `UPDATE deployments SET commit_sha = $2, commit_message = $3 WHERE id = $1`, d.id, commit.SHA, commit.Message); err != nil {
 			return internal(err)
 		}
-		if info, err = source.PackDir(out, filepath.Join(dir, "src"), d.s.Dockerfile, d.s.ContainerPort, limits); err != nil {
+		if info, err = source.PackDir(out, filepath.Join(dir, "src"), options, limits); err != nil {
 			return err
 		}
 	}
-	if info.GeneratedDockerfile {
-		say(fmt.Sprintf("No Dockerfile found; serving %q as a static site with nginx", info.StaticDir))
+	found := "Detected " + info.Framework
+	if info.Folder != "" {
+		found += " in the folder " + info.Folder
+	}
+	if info.Detail != "" {
+		found += ". " + info.Detail
+	}
+	say(found)
+	if _, err := e.Pool.Exec(ctx, `UPDATE deployments SET framework = $2, config = config || jsonb_build_object('exposedPort', $3::int) WHERE id = $1`, d.id, info.Framework, info.Port); err != nil {
+		return internal(err)
 	}
 	return internal(out.Close())
 }

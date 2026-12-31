@@ -25,6 +25,7 @@ const (
 	labelApp        = "harbour.app"
 	labelDeployment = "harbour.deployment"
 	labelSlot       = "harbour.slot"
+	labelPort       = "harbour.port" // on images
 	labelBuilder    = "harbour.builder"
 )
 

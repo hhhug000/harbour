@@ -24,24 +24,18 @@ type Limits struct {
 
 var DefaultLimits = Limits{Bytes: 1 << 30, Files: 50_000}
 
-// Info describes a finished context.
-type Info struct {
-	GeneratedDockerfile bool
-	StaticDir           string
-}
-
 type packer struct {
 	gz     *gzip.Writer
 	tw     *tar.Writer
 	limits Limits
 	files  int
 	left   int64
-	seen   map[string]bool // slash-separated paths of regular files
+	ignore string // the source's own .dockerignore
 }
 
 func newPacker(w io.Writer, limits Limits) *packer {
 	gz := gzip.NewWriter(w)
-	return &packer{gz: gz, tw: tar.NewWriter(gz), limits: limits, left: limits.Bytes, seen: map[string]bool{}}
+	return &packer{gz: gz, tw: tar.NewWriter(gz), limits: limits, left: limits.Bytes}
 }
 
 func (p *packer) count() error {
@@ -74,77 +68,81 @@ func (p *packer) addFile(name string, mode fs.FileMode, size int64, r io.Reader)
 	if _, err := io.ReadFull(r, make([]byte, 1)); n != size || err != io.EOF {
 		return fmt.Errorf("%s: size does not match its header", name)
 	}
-	p.seen[name] = true
 	return nil
 }
 
-// finish adds a static-site Dockerfile when there is none, and closes the tar.
-func (p *packer) finish(dockerfile string, port int) (Info, error) {
-	var info Info
-	if !p.seen[dockerfile] {
-		if dockerfile != "Dockerfile" {
-			return info, fmt.Errorf("there is no %s in the source", dockerfile)
+// finish adds the generated Dockerfile, if there is one, and closes the tar.
+func (p *packer) finish(gen *plan) error {
+	if gen != nil {
+		ignore := gen.ignore
+		if p.ignore != "" {
+			ignore = p.ignore + "\n" + ignore
 		}
-		dir, ok := p.staticDir()
-		if !ok {
-			return info, errors.New("found neither a Dockerfile nor an index.html (looked in the top folder, public, dist, build and _site)")
-		}
-		info = Info{GeneratedDockerfile: true, StaticDir: dir}
-		df := fmt.Sprintf("FROM nginx:alpine\nRUN sed -i -E 's/listen +80;/listen %d;/' /etc/nginx/conf.d/default.conf\nCOPY %s /usr/share/nginx/html\n", port, dir)
-		ignore := "**/.*\n**/node_modules\nDockerfile\n"
-		p.left += int64(len(df) + len(ignore))
+		p.left += int64(len(gen.dockerfile) + len(ignore))
 		p.limits.Files += 2
-		if err := p.addFile("Dockerfile", 0o644, int64(len(df)), strings.NewReader(df)); err != nil {
-			return info, err
-		}
-		if !p.seen[".dockerignore"] {
-			if err := p.addFile(".dockerignore", 0o644, int64(len(ignore)), strings.NewReader(ignore)); err != nil {
-				return info, err
+		for _, f := range [][2]string{{"Dockerfile", gen.dockerfile}, {"Dockerfile.dockerignore", ignore}} {
+			if err := p.addFile(f[0], 0o644, int64(len(f[1])), strings.NewReader(f[1])); err != nil {
+				return err
 			}
 		}
 	}
 	if err := p.tw.Close(); err != nil {
-		return info, err
+		return err
 	}
-	return info, p.gz.Close()
+	return p.gz.Close()
 }
 
-func (p *packer) staticDir() (string, bool) {
-	for _, dir := range []string{".", "public", "dist", "build", "_site"} {
-		if p.seen[path.Join(dir, "index.html")] {
-			return dir, true
-		}
+// inFolder returns a file's path in the context, which holds only folder.
+func inFolder(folder, name string) (string, bool) {
+	if folder == "" {
+		return name, true
 	}
-	return "", false
+	return strings.CutPrefix(name, folder+"/")
 }
+
+// readable is the most of one file that is read to detect a project.
+const readable = 8 << 20
 
 // PackDir writes dir as a context, leaving out git metadata.
-func PackDir(w io.Writer, dir, dockerfile string, port int, limits Limits) (Info, error) {
-	p := newPacker(w, limits)
+func PackDir(w io.Writer, dir string, o Options, limits Limits) (Info, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return Info{}, err
 	}
 	defer root.Close()
-	err = filepath.WalkDir(dir, func(full string, d fs.DirEntry, err error) error {
+	t := tree{names: map[string]bool{}, load: func(name string) []byte {
+		f, err := root.Open(filepath.FromSlash(name))
 		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(dir, full)
-		if err != nil || rel == "." {
-			return err
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" {
-				return filepath.SkipDir
-			}
 			return nil
 		}
-		info, err := d.Info()
+		defer f.Close()
+		b, _ := io.ReadAll(io.LimitReader(f, readable))
+		return b
+	}}
+	err = walk(dir, func(rel string, d fs.DirEntry) error {
+		if d.Type().IsRegular() {
+			t.names[filepath.ToSlash(rel)] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return Info{}, err
+	}
+	gen, info, err := detect(t, o)
+	if err != nil {
+		return info, err
+	}
+	p := newPacker(w, limits)
+	p.ignore = t.in(info.Folder).read(".dockerignore")
+	err = walk(dir, func(rel string, d fs.DirEntry) error {
+		name, ok := inFolder(info.Folder, filepath.ToSlash(rel))
+		if !ok {
+			return nil
+		}
+		stat, err := d.Info()
 		if err != nil {
 			return err
 		}
-		name := filepath.ToSlash(rel)
 		switch {
 		case d.Type().IsRegular():
 			f, err := root.Open(rel)
@@ -152,7 +150,7 @@ func PackDir(w io.Writer, dir, dockerfile string, port int, limits Limits) (Info
 				return err
 			}
 			defer f.Close()
-			return p.addFile(name, info.Mode(), info.Size(), f)
+			return p.addFile(name, stat.Mode(), stat.Size(), f)
 		case d.Type()&fs.ModeSymlink != 0: // kept as a link, never followed here
 			target, err := root.Readlink(rel)
 			if err != nil {
@@ -166,16 +164,41 @@ func PackDir(w io.Writer, dir, dockerfile string, port int, limits Limits) (Info
 		return fmt.Errorf("%s is not a regular file", name)
 	})
 	if err != nil {
-		return Info{}, err
+		return info, err
 	}
-	return p.finish(dockerfile, port)
+	return info, p.finish(gen)
 }
 
-// CleanDockerfile validates a Dockerfile path relative to the source root.
-func CleanDockerfile(name string) (string, error) {
-	clean := path.Clean(name)
-	if name == "" || path.IsAbs(name) || strings.ContainsAny(name, "\\\x00") || slices.Contains(strings.Split(name, "/"), "..") || clean == "." {
-		return "", errors.New("the Dockerfile path must stay inside the source")
+// walk visits everything but folders and git metadata.
+func walk(dir string, visit func(rel string, d fs.DirEntry) error) error {
+	return filepath.WalkDir(dir, func(full string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(dir, full)
+		if err != nil {
+			return err
+		}
+		return visit(rel, d)
+	})
+}
+
+// CleanPath validates a path relative to the source root. Empty stays empty.
+func CleanPath(name string) (string, error) {
+	if name = strings.TrimSpace(name); name == "" {
+		return "", nil
 	}
-	return clean, nil
+	if path.IsAbs(name) || strings.ContainsAny(name, "\\\x00\r\n") || slices.Contains(strings.Split(name, "/"), "..") {
+		return "", errors.New("must stay inside the source")
+	}
+	if name = path.Clean(name); name == "." {
+		return "", nil
+	}
+	return name, nil
 }

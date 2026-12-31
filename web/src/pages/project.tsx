@@ -81,6 +81,7 @@ export function Overview() {
     ["Version", versions.length ? versions.map((n) => `#${n}`).join(" and ") : "None"],
     ["Running on", a.live.length ? [...new Set(a.live.map((l) => l.nodeName))].join(", ") : "No server"],
     ["Source", a.sourceType === "zip" ? "ZIP upload" : a.sourceType === "git" ? a.gitUrl : `GitHub, branch ${a.gitBranch}`],
+    ["Built with", a.last?.framework ?? "Detected when you deploy"],
     ["Owner", a.owner],
   ]
   return (

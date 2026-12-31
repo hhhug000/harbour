@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -74,7 +76,7 @@ func (j *job) removeAll(ctx context.Context, labels ...string) error {
 }
 
 // build runs BuildKit in a throwaway container. The builder gets the source
-// and nothing else: this agent holds the registry credentials and pushes.
+// and the project's variables: this agent holds the registry credentials and pushes.
 func (j *job) build(parent context.Context) (string, error) {
 	spec := j.Build
 	ctx, cancel := context.WithTimeoutCause(parent, time.Duration(spec.TimeoutSeconds)*time.Second,
@@ -97,16 +99,21 @@ func (j *job) runBuild(ctx context.Context) (string, error) {
 		return "", err
 	}
 	memory := spec.MemoryMB << 20
+	cmd := []string{
+		"build", "--progress=plain", "--frontend=dockerfile.v0",
+		"--local=context=/work/src", "--local=dockerfile=/work/src", "--opt=filename=" + spec.Dockerfile,
+		"--secret=id=env,src=/work/env",
+		"--output=type=docker,name=" + spec.Image + ",dest=/work/image.tar",
+	}
+	if spec.Port != 0 {
+		cmd = append(cmd, fmt.Sprintf("--opt=label:%s=%d", labelPort, spec.Port))
+	}
 	created, err := j.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{
 			Image:      builderImage,
 			Entrypoint: []string{"buildctl-daemonless.sh"},
-			Cmd: []string{
-				"build", "--progress=plain", "--frontend=dockerfile.v0",
-				"--local=context=/work/src", "--local=dockerfile=/work/src", "--opt=filename=" + spec.Dockerfile,
-				"--output=type=docker,name=" + spec.Image + ",dest=/work/image.tar",
-			},
-			Labels: map[string]string{labelBuilder: j.StepID, labelNode: j.NodeID},
+			Cmd:        cmd,
+			Labels:     map[string]string{labelBuilder: j.StepID, labelNode: j.NodeID},
 		},
 		HostConfig: &container.HostConfig{
 			Privileged: true, // needed by BuildKit; build steps themselves are unprivileged
@@ -142,6 +149,15 @@ func (j *job) runBuild(ctx context.Context) (string, error) {
 	return j.push(ctx, spec)
 }
 
+// shellEnv renders variables for a shell to read.
+func shellEnv(env map[string]string) string {
+	var b strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(env)) {
+		fmt.Fprintf(&b, "%s='%s'\n", name, strings.ReplaceAll(env[name], "'", `'\''`))
+	}
+	return b.String()
+}
+
 // copySource streams the context from the control plane into the builder.
 func (j *job) copySource(ctx context.Context, id string) error {
 	res, err := j.request(ctx, http.MethodGet, fmt.Sprintf("/agent/v1/steps/%s/source?attempt=%d", j.StepID, j.Attempt), nil)
@@ -157,6 +173,12 @@ func (j *job) copySource(ctx context.Context, id string) error {
 	go func() { // prefix every entry: the archive endpoint needs an existing root
 		tw := tar.NewWriter(pw)
 		err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: "work/src/", Mode: 0o755})
+		if err == nil { // a mounted secret, so it does not end up in the image
+			env := shellEnv(j.Build.Env)
+			if err = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "work/env", Mode: 0o600, Size: int64(len(env))}); err == nil {
+				_, err = io.WriteString(tw, env)
+			}
+		}
 		for tr := tar.NewReader(gz); err == nil; {
 			var h *tar.Header
 			if h, err = tr.Next(); err != nil {

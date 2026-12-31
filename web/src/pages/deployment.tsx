@@ -85,6 +85,7 @@ export function DeploymentPage() {
           <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <Status value={d.status} />
             <span>{d.kind === "teardown" ? "Deleting the project" : d.kind === "redeploy" ? "Running an earlier version again" : sourceLabel(d)}</span>
+            {d.framework && <span>{d.framework}</span>}
             <span>
               {when(d.createdAt)}
               {d.triggeredBy ? ` by ${d.triggeredBy}` : d.trigger === "webhook" ? " by a push" : ""}

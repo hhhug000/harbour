@@ -41,6 +41,7 @@ type frozen struct {
 	HealthPath    string   `json:"healthPath"`
 	HealthTimeout int      `json:"healthTimeout"`
 	ContainerPort int      `json:"containerPort"`
+	ExposedPort   int      `json:"exposedPort,omitempty"` // read from the source's Dockerfile
 	MemoryMB      int64    `json:"memoryMb"`
 	CPUMillis     int64    `json:"cpuMillis"`
 	BaseMemoryMB  int64    `json:"baseMemoryMb"` // before scaling raised them
@@ -48,6 +49,8 @@ type frozen struct {
 	PIDs          int64    `json:"pids"`
 	LogMB         int      `json:"logMb"`
 	Dockerfile    string   `json:"dockerfile"`
+	Folder        string   `json:"folder,omitempty"`
+	StartCommand  string   `json:"startCommand,omitempty"`
 }
 
 type Request struct {
@@ -69,18 +72,18 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 		subdomain, sourceType string
 		deleting              bool
 		imageRef, digest, sha *string
-		message               *string
+		message, framework    *string
 	)
 	c := e.config()
 	s.PIDs, s.LogMB = int64(c.Limits.PIDs), c.Limits.LogMB
 	err := tx.QueryRow(ctx, `
 		SELECT owner_user_id, owner_org_id, subdomain, source_type, deleting_at IS NOT NULL,
 		       coalesce(strategy, $2), coalesce(canary_soak_seconds, $3), coalesce(failure_policy, $4),
-		       healthcheck_path, coalesce(healthcheck_timeout_s, $5), container_port, coalesce(memory_mb, $6), coalesce(cpu_millis, $7), dockerfile_path
+		       healthcheck_path, coalesce(healthcheck_timeout_s, $5), container_port, coalesce(memory_mb, $6), coalesce(cpu_millis, $7), dockerfile_path, folder, start_command
 		FROM apps WHERE id = $1 FOR UPDATE`, r.AppID, c.Rollout.Strategy, c.Rollout.SoakSeconds, c.Rollout.FailurePolicy,
 		c.Limits.HealthTimeout, c.Limits.MemoryMB, c.Limits.CPUMillis).
 		Scan(&ownerUser, &ownerOrg, &subdomain, &sourceType, &deleting, &s.Strategy, &s.SoakSeconds, &s.FailurePolicy,
-			&s.HealthPath, &s.HealthTimeout, &s.ContainerPort, &s.MemoryMB, &s.CPUMillis, &s.Dockerfile)
+			&s.HealthPath, &s.HealthTimeout, &s.ContainerPort, &s.MemoryMB, &s.CPUMillis, &s.Dockerfile, &s.Folder, &s.StartCommand)
 	if err != nil {
 		return "", apperr.FromDB(err)
 	}
@@ -113,8 +116,8 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 			return "", apperr.Conflict("upload a ZIP file to deploy this app")
 		}
 	case "redeploy":
-		err := tx.QueryRow(ctx, `SELECT image_ref, image_digest, commit_sha, commit_message FROM deployments WHERE id::text = $1 AND app_id = $2`,
-			r.FromID, r.AppID).Scan(&imageRef, &digest, &sha, &message)
+		err := tx.QueryRow(ctx, `SELECT image_ref, image_digest, commit_sha, commit_message, framework FROM deployments WHERE id::text = $1 AND app_id = $2`,
+			r.FromID, r.AppID).Scan(&imageRef, &digest, &sha, &message, &framework)
 		if err != nil {
 			return "", apperr.FromDB(err)
 		}
@@ -128,9 +131,9 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 	}
 	var id string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO deployments (app_id, number, kind, trigger, triggered_by, commit_sha, commit_message, image_ref, image_digest, config, env_enc)
-		SELECT $1, coalesce(max(number), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT env_enc FROM apps WHERE id = $1) FROM deployments WHERE app_id = $1
-		RETURNING id`, r.AppID, r.Kind, r.Trigger, r.UserID, sha, message, imageRef, digest, config).Scan(&id)
+		INSERT INTO deployments (app_id, number, kind, trigger, triggered_by, commit_sha, commit_message, image_ref, image_digest, config, framework, env_enc)
+		SELECT $1, coalesce(max(number), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9, $10, (SELECT env_enc FROM apps WHERE id = $1) FROM deployments WHERE app_id = $1
+		RETURNING id`, r.AppID, r.Kind, r.Trigger, r.UserID, sha, message, imageRef, digest, config, framework).Scan(&id)
 	if err != nil {
 		return "", err
 	}
@@ -220,6 +223,7 @@ type Deployment struct {
 	CommitSHA   *string    `json:"commitSha"`
 	Message     *string    `json:"commitMessage"`
 	Digest      *string    `json:"imageDigest"`
+	Framework   *string    `json:"framework"` // what the source was detected as
 	Status      string     `json:"status"`
 	Error       *string    `json:"error"`
 	CreatedAt   time.Time  `json:"createdAt"`
@@ -238,7 +242,7 @@ type Step struct {
 }
 
 const selectDeployment = `
-	SELECT d.id, d.app_id, coalesce(d.number, 0), d.kind, d.trigger, u.display_name, d.commit_sha, d.commit_message, d.image_digest,
+	SELECT d.id, d.app_id, coalesce(d.number, 0), d.kind, d.trigger, u.display_name, d.commit_sha, d.commit_message, d.image_digest, d.framework,
 	       d.status, d.error, d.created_at, d.started_at, d.finished_at
 	FROM deployments d LEFT JOIN users u ON u.id = d.triggered_by `
 

@@ -33,7 +33,8 @@ type Service struct {
 
 func (s *Service) zone() string { return s.Config.Get().General.AppsDomain }
 
-// Settings are the fields a user may set.
+// Settings are the fields a user may set. Harbour works out the Dockerfile,
+// folder, start command, port and health check that are left empty.
 type Settings struct {
 	Name           string  `json:"name"`
 	Subdomain      string  `json:"subdomain"`
@@ -42,6 +43,8 @@ type Settings struct {
 	GitHubRepoID   *int64  `json:"githubRepoId"`
 	AutoDeploy     bool    `json:"autoDeploy"`
 	DockerfilePath string  `json:"dockerfilePath"`
+	Folder         string  `json:"folder"`
+	StartCommand   string  `json:"startCommand"`
 	ContainerPort  int     `json:"containerPort"`
 	HealthPath     string  `json:"healthPath"`
 	MultiServer    bool    `json:"multiServer"`
@@ -85,6 +88,7 @@ type Latest struct {
 	Trigger   string    `json:"trigger"`
 	CommitSHA *string   `json:"commitSha"`
 	Message   *string   `json:"commitMessage"`
+	Framework *string   `json:"framework"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -109,13 +113,13 @@ type UpdateRequest struct {
 
 const selectApp = `
 	SELECT a.id, a.owner_user_id, a.owner_org_id, a.name, a.subdomain, a.hostname, a.source_type, a.git_url, a.git_branch,
-	       a.github_repo_id, a.git_token_enc IS NOT NULL, a.auto_deploy, a.dockerfile_path, a.container_port, a.memory_mb,
+	       a.github_repo_id, a.git_token_enc IS NOT NULL, a.auto_deploy, a.dockerfile_path, a.folder, a.start_command, a.container_port, a.memory_mb,
 	       a.cpu_millis, a.strategy, a.canary_soak_seconds, a.failure_policy, a.healthcheck_path, a.healthcheck_timeout_s, a.multi_server, a.min_copies, a.max_copies,
 	       a.deleting_at IS NOT NULL, a.created_at,
 	       ARRAY(SELECT node_id::text FROM app_nodes WHERE app_id = a.id ORDER BY position),
 	       coalesce((SELECT display_name FROM users WHERE id = a.owner_user_id), (SELECT name FROM orgs WHERE id = a.owner_org_id)),
 	       (SELECT json_build_object('id', id, 'number', number, 'status', status, 'trigger', trigger, 'commitSha', commit_sha,
-	          'commitMessage', commit_message, 'createdAt', created_at) FROM deployments WHERE app_id = a.id AND kind <> 'scale' ORDER BY number DESC LIMIT 1),
+	          'commitMessage', commit_message, 'framework', framework, 'createdAt', created_at) FROM deployments WHERE app_id = a.id AND kind <> 'scale' ORDER BY number DESC LIMIT 1),
 	       (SELECT coalesce(json_agg(json_build_object('nodeId', n.id, 'nodeName', n.name, 'deploymentId', d.id, 'number', d.number) ORDER BY n.name, i.slot), '[]')
 	        FROM app_instances i JOIN nodes n ON n.id = i.node_id JOIN deployments d ON d.id = i.deployment_id
 	        WHERE i.app_id = a.id AND i.state = 'live')
@@ -126,7 +130,7 @@ func (s *Service) scan(row pgx.CollectableRow, admin bool) (App, error) {
 	var o Overrides
 	var live, last []byte
 	err := row.Scan(&a.ID, &a.OwnerUserID, &a.OwnerOrgID, &a.Name, &a.Subdomain, &a.Hostname, &a.SourceType, &a.GitURL, &a.GitBranch,
-		&a.GitHubRepoID, &a.HasGitToken, &a.AutoDeploy, &a.DockerfilePath, &a.ContainerPort, &o.MemoryMB,
+		&a.GitHubRepoID, &a.HasGitToken, &a.AutoDeploy, &a.DockerfilePath, &a.Folder, &a.StartCommand, &a.ContainerPort, &o.MemoryMB,
 		&o.CPUMillis, &o.Strategy, &o.SoakSeconds, &o.FailurePolicy, &a.HealthPath, &o.HealthTimeout, &a.MultiServer, &o.MinCopies, &o.MaxCopies,
 		&a.Deleting, &a.CreatedAt, &o.NodeIDs, &a.Owner, &last, &live)
 	if err != nil {
@@ -183,13 +187,23 @@ func (st *Settings) normalize(sourceType string) error {
 		return errSubdomain
 	}
 	var err error
-	if st.DockerfilePath, err = source.CleanDockerfile(st.DockerfilePath); err != nil {
-		return apperr.Invalid("%v", err)
+	if st.DockerfilePath, err = source.CleanPath(st.DockerfilePath); err != nil {
+		return apperr.Invalid("the Dockerfile path %v", err)
 	}
-	if !strings.HasPrefix(st.HealthPath, "/") || strings.ContainsAny(st.HealthPath, " \r\n#") {
+	if st.DockerfilePath == "Dockerfile" { // used anyway if there is one
+		st.DockerfilePath = ""
+	}
+	if st.Folder, err = source.CleanPath(st.Folder); err != nil {
+		return apperr.Invalid("the folder %v", err)
+	}
+	st.StartCommand = strings.TrimSpace(st.StartCommand)
+	if len(st.StartCommand) > 1000 || strings.ContainsAny(st.StartCommand, "\r\n\x00") {
+		return apperr.Invalid("the start command must be one line of up to 1000 characters")
+	}
+	if st.HealthPath != "" && (!strings.HasPrefix(st.HealthPath, "/") || strings.ContainsAny(st.HealthPath, " \r\n#")) {
 		return apperr.Invalid("the health check path must start with /")
 	}
-	if st.ContainerPort < 1 || st.ContainerPort > 65535 {
+	if st.ContainerPort < 0 || st.ContainerPort > 65535 {
 		return apperr.Invalid("the port must be between 1 and 65535")
 	}
 	if st.GitBranch != nil && (*st.GitBranch == "" || strings.HasPrefix(*st.GitBranch, "-")) {
@@ -252,11 +266,11 @@ func (s *Service) Create(ctx context.Context, u auth.User, req CreateRequest) (s
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO apps (owner_user_id, owner_org_id, name, subdomain, zone, source_type, git_url, git_branch,
 			  git_connector_id, github_installation_id, github_repo_id, auto_deploy, dockerfile_path, container_port,
-			  healthcheck_path, multi_server)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+			  healthcheck_path, multi_server, folder, start_command)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
 			userID, req.OrgID, st.Name, st.Subdomain, s.zone(), req.SourceType, st.GitURL, st.GitBranch,
 			connector, installation, st.GitHubRepoID, st.AutoDeploy, st.DockerfilePath, st.ContainerPort,
-			st.HealthPath, st.MultiServer).Scan(&id); err != nil {
+			st.HealthPath, st.MultiServer, st.Folder, st.StartCommand).Scan(&id); err != nil {
 			return err
 		}
 		if req.GitToken != "" && req.SourceType == "git" {
@@ -337,10 +351,11 @@ func (s *Service) Update(ctx context.Context, u auth.User, id string, req Update
 		if _, err := tx.Exec(ctx, `
 			UPDATE apps SET name=$2, subdomain=$3, git_url=$4, git_branch=$5, github_repo_id=$6, auto_deploy=$7, dockerfile_path=$8,
 			  container_port=$9, healthcheck_path=$10, multi_server=$11,
-			  git_connector_id=coalesce($12, git_connector_id), github_installation_id=coalesce($13, github_installation_id)
+			  git_connector_id=coalesce($12, git_connector_id), github_installation_id=coalesce($13, github_installation_id),
+			  folder=$14, start_command=$15
 			WHERE id=$1`,
 			id, st.Name, st.Subdomain, st.GitURL, st.GitBranch, st.GitHubRepoID, st.AutoDeploy, st.DockerfilePath,
-			st.ContainerPort, st.HealthPath, st.MultiServer, connector, installation); err != nil {
+			st.ContainerPort, st.HealthPath, st.MultiServer, connector, installation, st.Folder, st.StartCommand); err != nil {
 			return err
 		}
 		if req.GitToken != nil && app.SourceType == "git" {

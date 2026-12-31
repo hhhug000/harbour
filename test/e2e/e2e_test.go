@@ -238,6 +238,41 @@ func site(files map[string]string) []byte {
 	return buf.Bytes()
 }
 
+// Without a Dockerfile, a port or a health check path, Harbour finds out how to
+// run a project. The variables are there while it is built, too.
+func TestDetection(t *testing.T) {
+	t.Parallel()
+	w := setup(t)
+	s := w.settings("auto")
+	s["dockerfilePath"], s["containerPort"], s["healthPath"] = "", 0, ""
+	app := w.create(s)
+	w.call("PATCH", "/api/apps/"+app+"/env", map[string]any{"set": map[string]string{"WORD": "it's $HOME"}}, nil)
+	id := w.upload(app, site(map[string]string{
+		"README.md":        "",
+		"web/package.json": `{"scripts":{"build":"node build.js","start":"node server.js"}}`,
+		"web/build.js":     `require("fs").writeFileSync("word", "built with " + process.env.WORD)`,
+		"web/server.js": `const word = require("fs").readFileSync("word", "utf8")
+require("http").createServer((q, r) => { r.statusCode = 404; r.end(word) }).listen(4321)`,
+	}))
+	w.waitFor(id, "succeeded")
+	if d := w.status(id); d.Framework == nil || *d.Framework != "Node.js" {
+		t.Fatalf("framework: %+v", d)
+	}
+	w.serves(app, "built with it's $HOME", "built with it's $HOME", "built with it's $HOME")
+
+	// nginx exposes port 80 itself, but this one listens on 8080.
+	id = w.upload(app, site(map[string]string{"Dockerfile": "FROM nginx:alpine\nRUN sed -i 's/ 80;/ 8080;/' /etc/nginx/conf.d/default.conf && echo own > /usr/share/nginx/html/index.html\nEXPOSE 8080"}))
+	w.waitFor(id, "succeeded")
+	w.serves(app, "own\n", "own\n", "own\n")
+
+	id = w.upload(app, site(map[string]string{"main.rs": ""}))
+	w.waitFor(id, "failed")
+	if d := w.status(id); d.Error == nil || !strings.Contains(*d.Error, "needs a Dockerfile") {
+		t.Fatalf("error: %+v", d)
+	}
+	w.serves(app, "own\n", "own\n", "own\n")
+}
+
 func page(text string) []byte { return site(map[string]string{"index.html": text}) }
 
 func (w *world) upload(app string, zip []byte) string {
@@ -258,7 +293,7 @@ func (w *world) status(id string) rollout.Deployment {
 
 func (w *world) waitFor(id, want string) {
 	w.t.Helper()
-	for deadline := time.Now().Add(100 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+	for deadline := time.Now().Add(4 * time.Minute); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 		if d := w.status(id); d.FinishedAt != nil {
 			if d.Status != want {
 				w.dump(id)
@@ -400,7 +435,7 @@ func TestRolloutLifecycle(t *testing.T) {
 		text.WriteString(sc.Text())
 	}
 	res.Body.Close()
-	if events["log"] < 5 || events["state"] < 3 || events["done"] != 1 || !strings.Contains(text.String(), "static site") {
+	if events["log"] < 5 || events["state"] < 3 || events["done"] != 1 || !strings.Contains(text.String(), "Detected Static site") {
 		t.Fatalf("event stream: %v", events)
 	}
 	w.waitFor(v1, "succeeded")

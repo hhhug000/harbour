@@ -34,6 +34,12 @@ func (j *job) start(ctx context.Context) (string, int, error) {
 	if err := j.ensureImage(ctx, spec.Image, spec.Registry); err != nil {
 		return "", 0, err
 	}
+	if spec.ContainerPort == 0 {
+		var err error
+		if spec.ContainerPort, err = j.exposedPort(ctx, spec.Image); err != nil {
+			return "", 0, err
+		}
+	}
 	netName := "harbour-app-" + j.AppID
 	_, err := j.docker.NetworkCreate(ctx, netName, client.NetworkCreateOptions{Driver: "bridge", Labels: map[string]string{labelManaged: "", labelApp: j.AppID}})
 	if err != nil && !strings.Contains(err.Error(), "already exists") {
@@ -43,7 +49,7 @@ func (j *job) start(ctx context.Context) (string, int, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	j.log("system", "Started on port %d, waiting for %s", port, spec.HealthPath)
+	j.log("system", "Started, waiting for an answer on port %d", spec.ContainerPort)
 	if err := j.waitHealthy(ctx, id, port); err != nil {
 		j.tailLogs(id)
 		j.remove(id)
@@ -51,6 +57,31 @@ func (j *job) start(ctx context.Context) (string, int, error) {
 	}
 	j.log("system", "Healthy")
 	return id, port, nil
+}
+
+// exposedPort returns the port that the image says it listens on: the one its
+// Dockerfile names, or else the lowest.
+func (j *job) exposedPort(ctx context.Context, image string) (int, error) {
+	res, err := j.docker.ImageInspect(ctx, image)
+	if err != nil {
+		return 0, err
+	}
+	lowest := 0
+	if res.Config != nil {
+		if n, err := strconv.Atoi(res.Config.Labels[labelPort]); err == nil && n > 0 && n < 65536 {
+			return n, nil
+		}
+		for exposed := range res.Config.ExposedPorts {
+			number, protocol, _ := strings.Cut(exposed, "/")
+			if n, err := strconv.Atoi(number); err == nil && n > 0 && protocol != "udp" && (lowest == 0 || n < lowest) {
+				lowest = n
+			}
+		}
+	}
+	if lowest == 0 {
+		return 80, nil
+	}
+	return lowest, nil
 }
 
 func (j *job) createAndStart(ctx context.Context, netName string) (string, int, error) {
@@ -128,7 +159,13 @@ var probe = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
+// healthy checks an app. Without a path, any answer but a server error will
+// do: an API may have nothing at /.
 func (j *job) healthy(ctx context.Context, port int, path string) error {
+	worst := 400
+	if path == "" {
+		path, worst = "/", 500
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+netip.AddrPortFrom(j.advertise, uint16(port)).String()+path, nil)
 	if err != nil {
 		return err
@@ -139,7 +176,7 @@ func (j *job) healthy(ctx context.Context, port int, path string) error {
 		return err
 	}
 	res.Body.Close()
-	if res.StatusCode >= 400 {
+	if res.StatusCode >= worst {
 		return fmt.Errorf("%s answered %s", path, res.Status)
 	}
 	return nil

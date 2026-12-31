@@ -519,7 +519,7 @@ function ZipStep({ file, choose, back, next }: { file: File | null; choose: (fil
   }
   return (
     <>
-      <Heading hint="A ZIP of your project folder, with its Dockerfile or index.html.">Upload your code</Heading>
+      <Heading hint="A ZIP of your project folder. Harbour works out how to run it.">Upload your code</Heading>
       <Card>
         <CardBody>
           <input
@@ -616,7 +616,7 @@ function DeployStep({ draft, source, code, value, onChange, env, onEnv, go, pend
         setTimeout(() => form.current?.reportValidity())
       }}
     >
-      <Heading hint="Check it over, then put it online.">Ready to deploy</Heading>
+      <Heading hint="Harbour works out how to build and run your code.">Ready to deploy</Heading>
       <Card>
         <ul className="divide-y">
           {facts.map(([step, icon, title, detail]) => (

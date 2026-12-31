@@ -3,8 +3,8 @@
 Self-hosted Docker deployments across several servers, behind one wildcard
 Proxy Host in Nginx Proxy Manager (NPM).
 
-- Deploy from a linked GitHub account, any git URL, or a ZIP file. A source
-  without a Dockerfile but with an `index.html` is served as a static site.
+- Deploy from a linked GitHub account, any git URL, or a ZIP file. No Dockerfile
+  needed: Harbour recognises JavaScript, Python, Go and static projects.
 - Each project starts as one copy. Harbour adds copies and raises limits while
   it is busy, undoes that when it is quiet, and moves copies off a dead server.
 - Roll out copy by copy, or to a canary first. A new version gets traffic only
@@ -76,6 +76,33 @@ docker exec <harbour-control container> harbour reset-settings login
 A project's owner chooses only whether it may run on multiple servers.
 Administrators decide which servers run projects, and can pin a project to
 certain servers or give it its own limits under **Admin, Project overrides**.
+
+## How projects are built
+
+Harbour uses the project's Dockerfile if it has one. Otherwise it looks at the
+source and writes one for that build:
+
+- **JavaScript**: Next.js, Nuxt, React Router, SvelteKit, Astro, Angular, Vite
+  and others by their packages, else the `start` script or the main file. npm,
+  pnpm, Yarn and Bun are chosen by lockfile. Sites that build to plain files are
+  served by nginx.
+- **Python**: Django, FastAPI, Flask, Starlette, Streamlit and Gradio, else
+  `main.py` or similar. Installs from uv, Poetry, Pipenv, `requirements.txt` or
+  `pyproject.toml`. Django migrations run each time a copy starts.
+- **Go**: the main package at the top or the only one in `cmd`.
+- **Static**: an `index.html` at the top or in `public`, `dist`, `build` or `_site`.
+
+[Supported frameworks](docs/frameworks.md) has the full list.
+
+A `web:` line in a `Procfile` replaces the start command. If the top folder holds
+no project, Harbour looks in the folders below it. Apps should listen on `$PORT`
+and on all addresses. Owners can enter the folder, start command, port, health
+check path or Dockerfile themselves under **Advanced** or the project's settings.
+
+The project's variables are available while it is built. Variables such as
+`VITE_*` and `NEXT_PUBLIC_*` end up in the pages, so do not put secrets in them. A
+Dockerfile of your own can read them with
+`RUN --mount=type=secret,id=env . /run/secrets/env; ...`.
 
 ## Scaling
 

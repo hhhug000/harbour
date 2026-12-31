@@ -64,25 +64,25 @@ func untar(t *testing.T, r io.Reader) map[string]string {
 func TestPackZip(t *testing.T) {
 	z := makeZip(t, entry{name: "site/index.html", body: "hi"}, entry{name: "site/css/a.css", body: "x"}, entry{name: "__MACOSX/junk"})
 	var out bytes.Buffer
-	info, err := PackZip(&out, z, z.Size(), "Dockerfile", 80, DefaultLimits)
+	info, err := PackZip(&out, z, z.Size(), Options{}, DefaultLimits)
 	if err != nil {
 		t.Fatal(err)
 	}
 	files := untar(t, &out)
-	if files["index.html"] != "hi" || files["css/a.css"] != "x" || len(files) != 4 || !info.GeneratedDockerfile {
+	if files["index.html"] != "hi" || files["css/a.css"] != "x" || len(files) != 4 || info.Framework != "Static site" {
 		t.Fatalf("%+v %v", info, files)
 	}
-	if !strings.Contains(files["Dockerfile"], "COPY . /usr/share/nginx/html") {
+	if !strings.Contains(files["Dockerfile"], "COPY . /site") {
 		t.Fatal(files["Dockerfile"])
 	}
 
 	z = makeZip(t, entry{name: "Dockerfile", body: "FROM scratch"})
 	out.Reset()
-	if info, err = PackZip(&out, z, z.Size(), "Dockerfile", 80, DefaultLimits); err != nil || info.GeneratedDockerfile || untar(t, &out)["Dockerfile"] != "FROM scratch" {
+	if info, err = PackZip(&out, z, z.Size(), Options{}, DefaultLimits); err != nil || info.Framework != "Dockerfile" || untar(t, &out)["Dockerfile"] != "FROM scratch" {
 		t.Fatalf("own Dockerfile: %+v, %v", info, err)
 	}
-	z = makeZip(t, entry{name: "main.go"})
-	if _, err = PackZip(io.Discard, z, z.Size(), "Dockerfile", 80, DefaultLimits); err == nil {
+	z = makeZip(t, entry{name: "main.rs"})
+	if _, err = PackZip(io.Discard, z, z.Size(), Options{}, DefaultLimits); err == nil {
 		t.Fatal("accepted a source with nothing to serve")
 	}
 }
@@ -121,19 +121,21 @@ func TestZipWithFalseSize(t *testing.T) {
 	i := bytes.LastIndex(raw, []byte("PK\x01\x02"))
 	copy(raw[i+24:], []byte{10, 0, 0, 0})
 	r := bytes.NewReader(raw)
-	if _, err := PackZip(io.Discard, r, r.Size(), "Dockerfile", 80, DefaultLimits); err == nil {
+	if _, err := PackZip(io.Discard, r, r.Size(), Options{}, DefaultLimits); err == nil {
 		t.Fatal("accepted a file larger than its header says")
 	}
 }
 
-func TestDockerfilePath(t *testing.T) {
-	for _, bad := range []string{"", "/Dockerfile", "../Dockerfile", "a/../../b", ".", `a\b`} {
-		if _, err := CleanDockerfile(bad); err == nil {
+func TestCleanPath(t *testing.T) {
+	for _, bad := range []string{"/Dockerfile", "../Dockerfile", "a/../../b", `a\b`, "a\nb"} {
+		if _, err := CleanPath(bad); err == nil {
 			t.Errorf("accepted %q", bad)
 		}
 	}
-	if got, err := CleanDockerfile("./docker/Dockerfile"); err != nil || got != "docker/Dockerfile" {
-		t.Error(got, err)
+	for in, want := range map[string]string{"": "", ".": "", " ./docker/Dockerfile": "docker/Dockerfile", "web/": "web"} {
+		if got, err := CleanPath(in); err != nil || got != want {
+			t.Errorf("%q: got %q, %v", in, got, err)
+		}
 	}
 }
 
@@ -187,7 +189,7 @@ func TestClone(t *testing.T) {
 		t.Fatalf("%+v, %v\n%s", commit, err, log.String())
 	}
 	var out bytes.Buffer
-	if _, err := PackDir(&out, dir, "Dockerfile", 80, DefaultLimits); err != nil {
+	if _, err := PackDir(&out, dir, Options{}, DefaultLimits); err != nil {
 		t.Fatal(err)
 	}
 	files := untar(t, &out)

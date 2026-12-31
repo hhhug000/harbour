@@ -93,7 +93,7 @@ func CheckZip(r io.ReaderAt, size int64, limits Limits) error {
 }
 
 // PackZip converts an upload into a context without writing its files to disk.
-func PackZip(w io.Writer, r io.ReaderAt, size int64, dockerfile string, port int, limits Limits) (Info, error) {
+func PackZip(w io.Writer, r io.ReaderAt, size int64, o Options, limits Limits) (Info, error) {
 	zr, err := zip.NewReader(r, size)
 	if err != nil {
 		return Info{}, badZip("%v", err)
@@ -102,9 +102,30 @@ func PackZip(w io.Writer, r io.ReaderAt, size int64, dockerfile string, port int
 	if err != nil {
 		return Info{}, err
 	}
-	p := newPacker(w, limits)
+	t := tree{names: map[string]bool{}, load: func(name string) []byte {
+		rc, err := files[name].Open()
+		if err != nil {
+			return nil
+		}
+		defer rc.Close()
+		b, _ := io.ReadAll(io.LimitReader(rc, readable))
+		return b
+	}}
 	for _, name := range names {
-		f := files[name]
+		t.names[name] = true
+	}
+	gen, info, err := detect(t, o)
+	if err != nil {
+		return info, err
+	}
+	p := newPacker(w, limits)
+	p.ignore = t.in(info.Folder).read(".dockerignore")
+	for _, full := range names {
+		name, ok := inFolder(info.Folder, full)
+		if !ok {
+			continue
+		}
+		f := files[full]
 		rc, err := f.Open()
 		if err != nil {
 			return Info{}, badZip("%s: %v", name, err)
@@ -115,5 +136,5 @@ func PackZip(w io.Writer, r io.ReaderAt, size int64, dockerfile string, port int
 			return Info{}, badZip("%v", err)
 		}
 	}
-	return p.finish(dockerfile, port)
+	return info, p.finish(gen)
 }

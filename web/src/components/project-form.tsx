@@ -24,9 +24,11 @@ export const defaults: Settings = {
   gitBranch: null,
   githubRepoId: null,
   autoDeploy: true,
-  dockerfilePath: "Dockerfile",
-  containerPort: 80,
-  healthPath: "/",
+  dockerfilePath: "",
+  folder: "",
+  startCommand: "",
+  containerPort: 0,
+  healthPath: "",
   multiServer: true,
 }
 
@@ -66,12 +68,28 @@ export function BranchField({ value, onChange, source }: PartProps & { source: S
   )
 }
 
+/** Harbour works out whatever is left empty. */
 export function BuildFields({ value, onChange }: PartProps) {
+  const text = (key: "folder" | "startCommand" | "dockerfilePath" | "healthPath", label: string, hint: string) => (
+    <Field label={label} hint={hint}>
+      {(id) => (
+        <Input
+          id={id}
+          placeholder="Automatic"
+          spellCheck={false}
+          autoCapitalize="none"
+          autoComplete="off"
+          value={value[key]}
+          onChange={(e) => onChange({ ...value, [key]: e.target.value })}
+        />
+      )}
+    </Field>
+  )
   return (
     <>
-      <Field label="Dockerfile" hint="Without one, a folder with index.html is served as a static site.">
-        {(id) => <Input id={id} required value={value.dockerfilePath} onChange={(e) => onChange({ ...value, dockerfilePath: e.target.value })} />}
-      </Field>
+      {text("folder", "Folder", "Where the project is, if not at the top.")}
+      {text("startCommand", "Start command", "Such as npm start. Not used with a Dockerfile.")}
+      {text("dockerfilePath", "Dockerfile", "Only if yours has another name or place.")}
       <Field label="Port" hint="The port your app listens on.">
         {(id) => (
           <Input
@@ -79,15 +97,13 @@ export function BuildFields({ value, onChange }: PartProps) {
             type="number"
             min={1}
             max={65535}
-            required
+            placeholder="Automatic"
             value={value.containerPort || ""}
             onChange={(e) => onChange({ ...value, containerPort: e.target.valueAsNumber || 0 })}
           />
         )}
       </Field>
-      <Field label="Health check path" hint="A new version goes live once this answers with a status below 400.">
-        {(id) => <Input id={id} required value={value.healthPath} onChange={(e) => onChange({ ...value, healthPath: e.target.value })} />}
-      </Field>
+      {text("healthPath", "Health check path", "A new version goes live once this answers without an error.")}
     </>
   )
 }

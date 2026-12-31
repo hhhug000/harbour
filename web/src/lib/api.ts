@@ -36,7 +36,10 @@ export interface Settings {
   gitBranch: string | null
   githubRepoId: number | null
   autoDeploy: boolean
+  /** Empty or 0 lets Harbour work it out, here and below. */
   dockerfilePath: string
+  folder: string
+  startCommand: string
   containerPort: number
   healthPath: string
   multiServer: boolean
@@ -66,7 +69,7 @@ export interface App extends Settings {
   hasGitToken: boolean
   deleting: boolean
   live: { nodeId: string; nodeName: string; deploymentId: string; number: number }[]
-  last: Pick<Deployment, "id" | "number" | "status" | "trigger" | "commitSha" | "commitMessage" | "createdAt"> | null
+  last: Pick<Deployment, "id" | "number" | "status" | "trigger" | "commitSha" | "commitMessage" | "framework" | "createdAt"> | null
   overrides?: Overrides
 }
 
@@ -95,6 +98,8 @@ export interface Deployment {
   commitSha: string | null
   commitMessage: string | null
   imageDigest: string | null
+  /** What the source was detected as, such as Next.js. */
+  framework: string | null
   status: string
   error: string | null
   createdAt: string

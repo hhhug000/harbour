@@ -36,25 +36,27 @@ type Credentials struct {
 }
 
 type Build struct {
-	Image          string      `json:"image"`
-	Dockerfile     string      `json:"dockerfile"`
-	Registry       Credentials `json:"registry"`
-	MemoryMB       int64       `json:"memoryMb"`
-	CPUMillis      int64       `json:"cpuMillis"`
-	PIDs           int64       `json:"pids"`
-	TimeoutSeconds int         `json:"timeoutSeconds"`
+	Image          string            `json:"image"`
+	Dockerfile     string            `json:"dockerfile"`
+	Env            map[string]string `json:"env"`  // offered to the build as the secret "env"
+	Port           int               `json:"port"` // recorded on the image, unless 0
+	Registry       Credentials       `json:"registry"`
+	MemoryMB       int64             `json:"memoryMb"`
+	CPUMillis      int64             `json:"cpuMillis"`
+	PIDs           int64             `json:"pids"`
+	TimeoutSeconds int               `json:"timeoutSeconds"`
 }
 
 type Start struct {
 	Image          string            `json:"image"` // repository@digest
 	Registry       Credentials       `json:"registry"`
 	Env            map[string]string `json:"env"`
-	ContainerPort  int               `json:"containerPort"`
+	ContainerPort  int               `json:"containerPort"` // 0: the one the image exposes
 	MemoryMB       int64             `json:"memoryMb"`
 	CPUMillis      int64             `json:"cpuMillis"`
 	PIDs           int64             `json:"pids"`
 	LogMB          int               `json:"logMb"`
-	HealthPath     string            `json:"healthPath"`
+	HealthPath     string            `json:"healthPath"` // empty: any answer to / will do
 	TimeoutSeconds int               `json:"timeoutSeconds"`
 }
 

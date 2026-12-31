@@ -1,6 +1,7 @@
 package rollout
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -76,8 +77,12 @@ func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind, deploymen
 		if _, err := e.Pool.Exec(ctx, `UPDATE deployments SET image_ref = $2 WHERE id = $1`, deploymentID, repository); err != nil {
 			return err
 		}
+		env, err := e.Apps.OpenEnv(sealed, t.AppID)
+		if err != nil {
+			return err
+		}
 		t.Build = &agentapi.Build{
-			Image: fmt.Sprintf("%s:%d", repository, number), Dockerfile: s.Dockerfile, Registry: e.credentials(repository),
+			Image: fmt.Sprintf("%s:%d", repository, number), Dockerfile: cmp.Or(s.Dockerfile, "Dockerfile"), Env: env, Port: s.ExposedPort, Registry: e.credentials(repository),
 			MemoryMB: b.MemoryMB, CPUMillis: b.CPUMillis, PIDs: b.PIDs, TimeoutSeconds: b.TimeoutMinutes * 60,
 		}
 	case "start":
