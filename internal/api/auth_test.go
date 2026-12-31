@@ -20,11 +20,16 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/coreos/go-oidc/v3/oidc/oidctest"
+	"github.com/hhhug000/harbour/internal/applogs"
+	"github.com/hhhug000/harbour/internal/apps"
 	"github.com/hhhug000/harbour/internal/auth"
 	"github.com/hhhug000/harbour/internal/config"
 	"github.com/hhhug000/harbour/internal/crypto"
 	"github.com/hhhug000/harbour/internal/db"
 	"github.com/hhhug000/harbour/internal/dbtest"
+	"github.com/hhhug000/harbour/internal/rollout"
+	"github.com/hhhug000/harbour/internal/settings"
+	"github.com/hhhug000/harbour/internal/settings/settingstest"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -86,10 +91,13 @@ type env struct {
 	url     string
 	pool    *pgxpool.Pool
 	auth    *auth.Service
+	store   *settings.Store
 	handler *http.Handler
 }
 
-func newEnv(t *testing.T, change func(*config.Control)) *env {
+// newEnv starts a dashboard without agents. admin is HARBOUR_BOOTSTRAP_ADMIN,
+// which also closes sign-up.
+func newEnv(t *testing.T, admin string) *env {
 	pool := dbtest.Pool(t)
 	if err := db.Migrate(context.Background(), pool); err != nil {
 		t.Fatal(err)
@@ -98,24 +106,24 @@ func newEnv(t *testing.T, change func(*config.Control)) *env {
 	var handler http.Handler
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
 	t.Cleanup(srv.Close)
-	publicURL, _ := url.Parse(srv.URL)
 	oidcProvider := config.Provider{Key: "main", Name: "Main", ClientID: "client", ClientSecret: "s", Issuer: p.URL, Scopes: []string{"openid"}}
 	plain := config.Provider{
-		Key: "plain", Name: "Plain", ClientID: "client", ClientSecret: "s", SubjectField: "id", NameField: "name", EmailField: "email",
+		Key: "plain", Type: "oauth2", Name: "Plain", ClientID: "client", ClientSecret: "s", SubjectField: "id", NameField: "name", EmailField: "email",
 		AuthURL: p.URL + "/auth", TokenURL: p.URL + "/token", UserinfoURL: p.URL + "/user",
 	}
-	cfg := config.Control{PublicURL: publicURL, OpenSignup: true, Providers: []config.Provider{oidcProvider, plain}}
-	if change != nil {
-		change(&cfg)
-	}
 	sealer, _ := crypto.NewSealer(make([]byte, 32))
-	svc := auth.New(pool, sealer, cfg)
+	store := settingstest.Store(t, pool, sealer, srv.URL, func(s *settings.Settings) {
+		s.Login.OpenSignup, s.Login.Providers = admin == "", []config.Provider{oidcProvider, plain}
+	})
+	svc := auth.New(pool, sealer, store, config.Control{BootstrapAdmin: admin})
+	store.CheckProvider = svc.CheckProvider
+	appsSvc := &apps.Service{Pool: pool, Sealer: sealer, Config: store}
 	var err error
-	handler, err = New(Deps{DB: pool, Auth: svc, PublicURL: publicURL, Dist: fstest.MapFS{"index.html": {Data: []byte("home")}}})
+	handler, err = New(Deps{DB: pool, Settings: store, Auth: svc, Apps: appsSvc, Rollout: &rollout.Engine{Pool: pool, Apps: appsSvc}, Logs: applogs.NewHub(), Dist: fstest.MapFS{"index.html": {Data: []byte("home")}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &env{t, p, srv.URL, pool, svc, &handler}
+	return &env{t, p, srv.URL, pool, svc, store, &handler}
 }
 
 type browser struct {
@@ -147,7 +155,12 @@ func (b *browser) visit(u string) string {
 
 func (b *browser) call(method, path, origin string, out any) int {
 	b.t.Helper()
-	req, _ := http.NewRequest(method, b.url+path, nil)
+	return b.send(method, path, origin, "", out)
+}
+
+func (b *browser) send(method, path, origin, in string, out any) int {
+	b.t.Helper()
+	req, _ := http.NewRequest(method, b.url+path, strings.NewReader(in))
 	if origin != "" {
 		req.Header.Set("Origin", origin)
 	}
@@ -173,7 +186,7 @@ func (b *browser) want(status int, method, path, origin string, out any) {
 }
 
 func TestSignInAndOut(t *testing.T) {
-	e := newEnv(t, nil)
+	e := newEnv(t, "")
 	b := e.browser()
 	b.want(401, "GET", "/api/me", "", nil)
 	if got := b.signIn("main", "ada"); got != "/" {
@@ -211,7 +224,7 @@ func TestSignInAndOut(t *testing.T) {
 }
 
 func TestSessionsEnd(t *testing.T) {
-	e := newEnv(t, nil)
+	e := newEnv(t, "")
 	for name, sql := range map[string]string{
 		"expired":  `UPDATE sessions SET expires_at = now()`,
 		"idle":     `UPDATE sessions SET last_seen_at = now() - interval '8 days'`,
@@ -234,7 +247,7 @@ func TestSessionsEnd(t *testing.T) {
 }
 
 func TestRevokeAnotherSession(t *testing.T) {
-	e := newEnv(t, nil)
+	e := newEnv(t, "")
 	laptop, phone, stranger := e.browser(), e.browser(), e.browser()
 	laptop.signIn("main", "ada")
 	phone.signIn("main", "ada")
@@ -257,7 +270,7 @@ func TestRevokeAnotherSession(t *testing.T) {
 }
 
 func TestWritesNeedDashboardOrigin(t *testing.T) {
-	e := newEnv(t, nil)
+	e := newEnv(t, "")
 	b := e.browser()
 	b.signIn("main", "ada")
 	for _, origin := range []string{"", "null", "https://app.example.com", e.url + ".example.com"} {
@@ -267,7 +280,7 @@ func TestWritesNeedDashboardOrigin(t *testing.T) {
 }
 
 func TestCallbackIsBoundToTheBrowser(t *testing.T) {
-	e := newEnv(t, nil)
+	e := newEnv(t, "")
 	attacker, victim := e.browser(), e.browser()
 	e.idp.as = "attacker"
 	var callback string
@@ -299,7 +312,7 @@ func TestCallbackIsBoundToTheBrowser(t *testing.T) {
 
 func TestClosedSignupAndBootstrapAdmin(t *testing.T) {
 	for _, admin := range []string{"main:sub-boss", "main:boss@example.com"} {
-		e := newEnv(t, func(c *config.Control) { c.OpenSignup, c.BootstrapAdmin = false, admin })
+		e := newEnv(t, admin)
 		b := e.browser()
 		if got := b.signIn("main", "eve"); got != "/?error=signup_closed" {
 			t.Fatalf("landed on %s", got)
@@ -311,14 +324,14 @@ func TestClosedSignupAndBootstrapAdmin(t *testing.T) {
 			t.Fatalf("%s: not an admin", admin)
 		}
 	}
-	e := newEnv(t, func(c *config.Control) { c.OpenSignup, c.BootstrapAdmin = false, "main:unverified@example.com" })
+	e := newEnv(t, "main:unverified@example.com")
 	if got := e.browser().signIn("main", "unverified"); got != "/?error=signup_closed" {
 		t.Fatalf("an unverified email became admin: %s", got)
 	}
 }
 
 func TestLinkAndUnlink(t *testing.T) {
-	e := newEnv(t, nil)
+	e := newEnv(t, "")
 	b := e.browser()
 	b.signIn("main", "ada")
 	link := func(b *browser, as string) string {
@@ -362,9 +375,10 @@ func TestLinkAndUnlink(t *testing.T) {
 }
 
 func TestHTTPSCookies(t *testing.T) {
-	h := &authHandler{secure: true}
+	h := &authHandler{settings: settingstest.Store(t, nil, nil, "https://harbour.example.com", nil)}
 	w := httptest.NewRecorder()
 	c := ginContext(w)
+	c.Request = httptest.NewRequest("GET", "/", nil)
 	h.setCookie(c, sessionCookie, "v", time.Hour)
 	got := w.Header().Get("Set-Cookie")
 	if got != "__Host-harbour_session=v; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax" {

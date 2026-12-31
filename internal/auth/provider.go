@@ -27,9 +27,8 @@ type Identity struct {
 }
 
 type provider struct {
-	cfg         config.Provider
-	redirectURL string
-	client      *http.Client
+	cfg    config.Provider
+	client *http.Client
 
 	mu   sync.Mutex
 	oidc *oidc.Provider // discovered on first use, so an outage cannot stop startup
@@ -68,12 +67,12 @@ func (p *provider) discover() (*oidc.Provider, error) {
 	return p.oidc, nil
 }
 
-func (p *provider) oauth() (*oauth2.Config, error) {
+func (p *provider) oauth(f flow) (*oauth2.Config, error) {
 	c := &oauth2.Config{
 		ClientID:     p.cfg.ClientID,
 		ClientSecret: p.cfg.ClientSecret,
 		Scopes:       p.cfg.Scopes,
-		RedirectURL:  p.redirectURL,
+		RedirectURL:  f.Base + "/auth/callback/" + p.cfg.Key,
 		Endpoint:     oauth2.Endpoint{AuthURL: p.cfg.AuthURL, TokenURL: p.cfg.TokenURL},
 	}
 	if p.cfg.Issuer != "" {
@@ -87,7 +86,7 @@ func (p *provider) oauth() (*oauth2.Config, error) {
 }
 
 func (p *provider) authURL(f flow) (string, error) {
-	c, err := p.oauth()
+	c, err := p.oauth(f)
 	if err != nil {
 		return "", err
 	}
@@ -101,7 +100,7 @@ func (p *provider) authURL(f flow) (string, error) {
 // identify trades the code for the caller's identity. Provider tokens are
 // then dropped: nothing after login needs them.
 func (p *provider) identify(ctx context.Context, code string, f flow) (Identity, error) {
-	c, err := p.oauth()
+	c, err := p.oauth(f)
 	if err != nil {
 		return Identity{}, err
 	}

@@ -16,9 +16,15 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func (e *Engine) credentials() agentapi.Credentials {
-	server, _, _ := strings.Cut(e.Registry.Prefix, "/")
-	return agentapi.Credentials{Server: server, Username: e.Registry.Username, Password: e.Registry.Password}
+// credentials returns the login for an image, unless it is kept in a registry
+// that is no longer the one in the settings.
+func (e *Engine) credentials(image string) agentapi.Credentials {
+	b := e.config().Builds
+	server, _, _ := strings.Cut(b.Registry, "/")
+	if from, _, _ := strings.Cut(image, "/"); from != server {
+		return agentapi.Credentials{Server: from}
+	}
+	return agentapi.Credentials{Server: server, Username: b.RegistryUsername, Password: b.RegistryPassword}
 }
 
 // NextTask claims a ready step for a node. It returns nil when there is none.
@@ -53,15 +59,24 @@ func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind string) er
 		Scan(&raw, &number, &ref, &digest); err != nil {
 		return err
 	}
-	var s settings
+	var s frozen
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return err
 	}
+	if s.PIDs == 0 { // queued before an update
+		s.PIDs, s.LogMB = 512, 30
+	}
 	switch kind {
 	case "build":
+		// Recorded now, in case the registry is changed during the build.
+		b := e.config().Builds
+		repository := b.Registry + "/harbour/" + t.AppID
+		if _, err := e.Pool.Exec(ctx, `UPDATE deployments SET image_ref = $2 WHERE id = $1`, t.DeploymentID, repository); err != nil {
+			return err
+		}
 		t.Build = &agentapi.Build{
-			Image: fmt.Sprintf("%s:%d", e.repository(t.AppID), number), Dockerfile: s.Dockerfile, Registry: e.credentials(),
-			MemoryMB: e.Build.MemoryMB, CPUMillis: e.Build.CPUMillis, PIDs: e.Build.PIDs, TimeoutSeconds: e.Build.TimeoutMinutes * 60,
+			Image: fmt.Sprintf("%s:%d", repository, number), Dockerfile: s.Dockerfile, Registry: e.credentials(repository),
+			MemoryMB: b.MemoryMB, CPUMillis: b.CPUMillis, PIDs: b.PIDs, TimeoutSeconds: b.TimeoutMinutes * 60,
 		}
 	case "start":
 		if ref == nil || digest == nil {
@@ -72,15 +87,16 @@ func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind string) er
 			return err
 		}
 		t.Start = &agentapi.Start{
-			Image: *ref + "@" + *digest, Registry: e.credentials(), Env: env, ContainerPort: s.ContainerPort,
-			MemoryMB: s.MemoryMB, CPUMillis: s.CPUMillis, HealthPath: s.HealthPath, TimeoutSeconds: s.HealthTimeout,
+			Image: *ref + "@" + *digest, Registry: e.credentials(*ref), Env: env, ContainerPort: s.ContainerPort,
+			MemoryMB: s.MemoryMB, CPUMillis: s.CPUMillis, PIDs: s.PIDs, LogMB: s.LogMB,
+			HealthPath: s.HealthPath, TimeoutSeconds: s.HealthTimeout,
 		}
 	case "soak":
 		t.Soak = &agentapi.Soak{HealthPath: s.HealthPath, Seconds: s.SoakSeconds}
 		return e.Pool.QueryRow(ctx, `SELECT container_id, host_port FROM app_instances WHERE deployment_id = $1 AND node_id = $2 AND state = 'live'`,
 			t.DeploymentID, t.NodeID).Scan(&t.Soak.ContainerID, &t.Soak.HostPort)
 	case "retire":
-		t.Retire = &agentapi.Retire{DrainSeconds: int(e.Drain.Seconds())}
+		t.Retire = &agentapi.Retire{DrainSeconds: e.config().Rollout.DrainSeconds}
 		err := e.Pool.QueryRow(ctx, `SELECT deployment_id FROM app_instances WHERE app_id = $1 AND node_id = $2 AND state = 'live'`,
 			t.AppID, t.NodeID).Scan(&t.Retire.KeepDeploymentID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -91,8 +107,6 @@ func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind string) er
 	}
 	return nil
 }
-
-func (e *Engine) repository(appID string) string { return e.Registry.Prefix + "/harbour/" + appID }
 
 // Progress extends a step's lease and stores log lines. The attempt number
 // keeps an agent that lost its lease from touching the retry.
@@ -105,7 +119,7 @@ func (e *Engine) Progress(ctx context.Context, nodeID, stepID string, p agentapi
 		RETURNING d.id, d.cancel_requested AND d.outcome IS NULL AND s.kind <> 'retire'`,
 		stepID, nodeID, p.Attempt, agentapi.LeaseDuration).Scan(&deploymentID, &cancel)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, errGone
+		return false, ErrGone
 	}
 	if err != nil || len(p.Lines) == 0 {
 		return cancel, err
@@ -132,14 +146,14 @@ func (e *Engine) Complete(ctx context.Context, nodeID, stepID string, r agentapi
 			WHERE d.id = s.deployment_id AND s.id::text = $1 AND s.node_id = $2 AND s.attempt = $3 AND s.state = 'running'
 			RETURNING s.kind, d.id, d.app_id`, stepID, nodeID, r.Attempt, state, strings.ToValidUTF8(r.Error, "?")).Scan(&kind, &deploymentID, &appID)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return errGone
+			return ErrGone
 		}
 		if err != nil || state == "failed" {
 			return err
 		}
 		switch kind {
 		case "build":
-			_, err = tx.Exec(ctx, `UPDATE deployments SET image_ref = $2, image_digest = $3 WHERE id = $1`, deploymentID, e.repository(appID), r.Digest)
+			_, err = tx.Exec(ctx, `UPDATE deployments SET image_digest = $2 WHERE id = $1`, deploymentID, r.Digest)
 		case "start":
 			if _, err = tx.Exec(ctx, `DELETE FROM app_instances WHERE deployment_id = $1 AND node_id = $2`, deploymentID, nodeID); err != nil {
 				return err
@@ -161,7 +175,7 @@ func (e *Engine) Source(ctx context.Context, nodeID, stepID string, attempt int)
 		SELECT deployment_id FROM deployment_steps
 		WHERE id::text = $1 AND node_id = $2 AND attempt = $3 AND kind = 'build' AND state = 'running'`, stepID, nodeID, attempt).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, errGone
+		return nil, ErrGone
 	}
 	if err != nil {
 		return nil, err
@@ -189,8 +203,18 @@ func (e *Engine) Routes(ctx context.Context) (agentapi.Routes, error) {
 		fmt.Fprintln(h, host, up)
 		return nil
 	})
+	if err != nil {
+		return r, err
+	}
+	c := e.config()
+	for _, route := range c.General.Routes {
+		r.Hosts[route.Host] = []string{route.Target}
+		fmt.Fprintln(h, route.Host, route.Target)
+	}
+	r.Dashboard, r.TrustedProxies = c.PublicURL.Hostname(), c.General.TrustedProxies
+	fmt.Fprintln(h, r.Dashboard, r.TrustedProxies)
 	r.Version = hex.EncodeToString(h.Sum(nil)[:16])
-	return r, err
+	return r, nil
 }
 
 // WaitRoutes returns once the routes differ from version, or after a while.

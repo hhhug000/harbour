@@ -24,7 +24,8 @@ type Table map[string][]*url.URL
 type Router struct {
 	static  Table
 	table   atomic.Pointer[Table]
-	trusted []netip.Prefix
+	initial []netip.Prefix // trusted proxies from the stack
+	trusted atomic.Pointer[[]netip.Prefix]
 	proxy   *httputil.ReverseProxy
 }
 
@@ -32,7 +33,8 @@ type targetsKey struct{}
 
 // New creates a router. Static routes always win over the ones in Store.
 func New(static map[string]*url.URL, trusted []netip.Prefix) *Router {
-	r := &Router{static: Table{}, trusted: trusted}
+	r := &Router{static: Table{}, initial: trusted}
+	r.trusted.Store(&trusted)
 	for host, u := range static {
 		r.static[host] = []*url.URL{u}
 	}
@@ -141,7 +143,7 @@ func (r *Router) isTrusted(remote string) bool {
 		return false
 	}
 	addr := ap.Addr().Unmap()
-	for _, p := range r.trusted {
+	for _, p := range *r.trusted.Load() {
 		if p.Contains(addr) {
 			return true
 		}

@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"testing/fstest"
 
 	"github.com/hhhug000/harbour/internal/auth"
 	"github.com/hhhug000/harbour/internal/config"
+	"github.com/hhhug000/harbour/internal/settings/settingstest"
 )
 
 type fakeDB struct{ err error }
@@ -22,13 +22,13 @@ func TestRoutes(t *testing.T) {
 		"index.html":       {Data: []byte("<title>Harbour</title>")},
 		"assets/app-1a.js": {Data: []byte("js")},
 	}
-	publicURL, _ := url.Parse("https://harbour.example.com")
-	svc := auth.New(nil, nil, config.Control{PublicURL: publicURL})
-	up, err := New(Deps{DB: fakeDB{}, Auth: svc, PublicURL: publicURL, Dist: dist})
+	store := settingstest.Store(t, nil, nil, "https://harbour.example.com", nil)
+	svc := auth.New(nil, nil, store, config.Control{})
+	up, err := New(Deps{DB: fakeDB{}, Auth: svc, Settings: store, Dist: dist})
 	if err != nil {
 		t.Fatal(err)
 	}
-	down, _ := New(Deps{DB: fakeDB{errors.New("down")}, Auth: svc, PublicURL: publicURL, Dist: dist})
+	down, _ := New(Deps{DB: fakeDB{errors.New("down")}, Auth: svc, Settings: store, Dist: dist})
 
 	for _, tc := range []struct {
 		method, path string

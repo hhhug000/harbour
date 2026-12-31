@@ -1,17 +1,18 @@
 import { useQuery } from "@tanstack/react-query"
-import { Anchor, LogOut } from "lucide-react"
-import { Link, NavLink, Route, Routes, useSearchParams } from "react-router"
+import { Navigate, Route, Routes, useSearchParams } from "react-router"
 
-import { ErrorText, useAction } from "@/components/common"
+import { Empty, ErrorText } from "@/components/common"
+import { Shell } from "@/components/shell"
 import { Button } from "@/components/ui/button"
 import { api, ApiError, type User } from "@/lib/api"
-import { cn } from "@/lib/utils"
 import { Account } from "@/pages/account"
-import { Admin } from "@/pages/admin"
-import { AppPage } from "@/pages/app"
-import { AppsPage } from "@/pages/apps"
+import { Names, People, ProjectOverrides, Servers } from "@/pages/admin"
+import { Builds, General, GitHubApp, Limits, Rollouts, SignInSettings, StackSettings } from "@/pages/configure"
 import { DeploymentPage } from "@/pages/deployment"
-import { NewApp } from "@/pages/new-app"
+import { LogsPage } from "@/pages/logs"
+import { NewProject } from "@/pages/new-project"
+import { Deployments, Overview, ProjectSettings, Variables } from "@/pages/project"
+import { ProjectsPage } from "@/pages/projects"
 import { SignIn } from "@/pages/sign-in"
 
 const problems: Record<string, string> = {
@@ -32,11 +33,6 @@ function Problem() {
 
 export function App() {
   const me = useQuery({ queryKey: ["me"], queryFn: () => api<User>("GET", "/me"), retry: false, staleTime: 60_000 })
-  const logout = useAction(
-    () => api("POST", "/logout"),
-    () => window.location.assign("/"),
-  )
-
   if (me.isPending) return null
   if (me.isError) {
     if (me.error instanceof ApiError && me.error.status === 401)
@@ -54,49 +50,37 @@ export function App() {
       </main>
     )
   }
-  const nav = ({ isActive }: { isActive: boolean }) =>
-    cn("rounded-md px-3 py-1.5 text-sm hover:bg-accent", isActive && "bg-accent font-medium")
-
   return (
-    <>
-      <header className="border-b">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
-          <Link to="/" className="flex items-center gap-2 font-semibold">
-            <Anchor className="size-4" aria-hidden /> Harbour
-          </Link>
-          <nav className="flex gap-1">
-            <NavLink to="/" end className={nav}>
-              Apps
-            </NavLink>
-            {me.data.isAdmin && (
-              <NavLink to="/admin" className={nav}>
-                Admin
-              </NavLink>
-            )}
-            <NavLink to="/account" className={nav}>
-              Account
-            </NavLink>
-          </nav>
-          <div className="ml-auto flex items-center gap-2 text-sm text-muted-foreground">
-            {me.data.name}
-            <Button variant="ghost" size="icon" aria-label="Sign out" title="Sign out" onClick={() => logout.mutate()}>
-              <LogOut aria-hidden />
-            </Button>
-          </div>
-        </div>
-      </header>
-      <main className="mx-auto flex max-w-5xl flex-col gap-6 px-4 py-8">
-        <Problem />
-        <Routes>
-          <Route path="/" element={<AppsPage />} />
-          <Route path="/new" element={<NewApp />} />
-          <Route path="/apps/:id" element={<AppPage />} />
-          <Route path="/deployments/:id" element={<DeploymentPage />} />
-          <Route path="/account" element={<Account />} />
-          <Route path="/admin" element={<Admin me={me.data} />} />
-          <Route path="*" element={<p>There is nothing here.</p>} />
-        </Routes>
-      </main>
-    </>
+    <Shell me={me.data}>
+      <Problem />
+      <Routes>
+        <Route path="/" element={<ProjectsPage me={me.data} />} />
+        <Route path="/new" element={<NewProject />} />
+        <Route path="/projects/:id" element={<Overview />} />
+        <Route path="/projects/:id/deployments" element={<Deployments />} />
+        <Route path="/projects/:id/deployments/:deployment" element={<DeploymentPage />} />
+        <Route path="/projects/:id/logs" element={<LogsPage />} />
+        <Route path="/projects/:id/variables" element={<Variables />} />
+        <Route path="/projects/:id/settings" element={<ProjectSettings />} />
+        <Route path="/account" element={<Account />} />
+        {me.data.isAdmin && (
+          <Route path="/admin">
+            <Route index element={<Navigate to="servers" replace />} />
+            <Route path="servers" element={<Servers />} />
+            <Route path="projects" element={<ProjectOverrides />} />
+            <Route path="people" element={<People me={me.data} />} />
+            <Route path="names" element={<Names />} />
+            <Route path="general" element={<General />} />
+            <Route path="sign-in" element={<SignInSettings />} />
+            <Route path="rollouts" element={<Rollouts />} />
+            <Route path="builds" element={<Builds />} />
+            <Route path="limits" element={<Limits />} />
+            <Route path="github" element={<GitHubApp />} />
+            <Route path="stack" element={<StackSettings />} />
+          </Route>
+        )}
+        <Route path="*" element={<Empty title="There is nothing here" />} />
+      </Routes>
+    </Shell>
   )
 }

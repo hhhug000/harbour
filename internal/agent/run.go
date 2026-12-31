@@ -54,7 +54,7 @@ func (j *job) start(ctx context.Context) (string, int, error) {
 
 func (j *job) createAndStart(ctx context.Context, netName string) (string, int, error) {
 	spec := j.Start
-	memory, pids := spec.MemoryMB<<20, int64(512)
+	memory := spec.MemoryMB << 20
 	inner, err := network.ParsePort(fmt.Sprintf("%d/tcp", spec.ContainerPort))
 	if err != nil {
 		return "", 0, err
@@ -76,8 +76,8 @@ func (j *job) createAndStart(ctx context.Context, netName string) (string, int, 
 				PortBindings:  network.PortMap{inner: {{HostIP: j.advertise, HostPort: strconv.Itoa(port)}}},
 				RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
 				SecurityOpt:   []string{"no-new-privileges:true"},
-				Resources:     container.Resources{Memory: memory, MemorySwap: memory, NanoCPUs: spec.CPUMillis * 1e6, PidsLimit: &pids},
-				LogConfig:     container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "3"}},
+				Resources:     container.Resources{Memory: memory, MemorySwap: memory, NanoCPUs: spec.CPUMillis * 1e6, PidsLimit: &spec.PIDs},
+				LogConfig:     container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": fmt.Sprintf("%dm", max(1, spec.LogMB/3)), "max-file": "3"}},
 			},
 		})
 		if err != nil {

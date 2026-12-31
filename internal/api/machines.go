@@ -22,6 +22,8 @@ func (h *machineHandler) register(r *gin.Engine) {
 	r.GET("/router/v1/routes", h.routes)
 	a := r.Group("/agent/v1", h.requireNode)
 	a.POST("/poll", h.poll)
+	a.POST("/logs", h.waitLogs)
+	a.POST("/logs/:id", h.pushLogs)
 	a.POST("/steps/:id/progress", h.progress)
 	a.POST("/steps/:id/result", h.result)
 	a.GET("/steps/:id/source", h.source)

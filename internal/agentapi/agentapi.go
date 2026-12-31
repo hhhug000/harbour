@@ -49,6 +49,8 @@ type Start struct {
 	ContainerPort  int               `json:"containerPort"`
 	MemoryMB       int64             `json:"memoryMb"`
 	CPUMillis      int64             `json:"cpuMillis"`
+	PIDs           int64             `json:"pids"`
+	LogMB          int               `json:"logMb"`
 	HealthPath     string            `json:"healthPath"`
 	TimeoutSeconds int               `json:"timeoutSeconds"`
 }
@@ -90,8 +92,33 @@ type ProgressReply struct {
 	Cancel bool `json:"cancel"`
 }
 
-// Routes maps host names to upstream base URLs.
+// LogRequest asks an agent to stream the output of one app's containers.
+type LogRequest struct {
+	ID     string    `json:"id"`
+	NodeID string    `json:"nodeId"`
+	AppID  string    `json:"appId"`
+	Tail   int       `json:"tail"`
+	Since  time.Time `json:"since"` // set when an interrupted stream resumes
+}
+
+// LogBatch carries new lines. Agents also send empty ones to show that a
+// quiet stream is alive.
+type LogBatch struct {
+	Lines   []AppLogLine `json:"lines"`
+	Skipped int          `json:"skipped"` // lines dropped because the app writes too fast
+}
+
+type AppLogLine struct {
+	At           time.Time `json:"at"`
+	Stream       string    `json:"stream"` // stdout or stderr
+	DeploymentID string    `json:"deploymentId"`
+	Line         string    `json:"line"`
+}
+
+// Routes tells the router where to send each host name.
 type Routes struct {
-	Version string              `json:"version"`
-	Hosts   map[string][]string `json:"hosts"`
+	Version        string              `json:"version"`
+	Hosts          map[string][]string `json:"hosts"`          // upstream base URLs
+	Dashboard      string              `json:"dashboard"`      // host name of the control plane
+	TrustedProxies []string            `json:"trustedProxies"` // empty: as set in the router's stack
 }

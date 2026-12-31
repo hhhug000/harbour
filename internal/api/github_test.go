@@ -22,6 +22,8 @@ import (
 	"github.com/hhhug000/harbour/internal/crypto"
 	"github.com/hhhug000/harbour/internal/github"
 	"github.com/hhhug000/harbour/internal/rollout"
+	"github.com/hhhug000/harbour/internal/settings"
+	"github.com/hhhug000/harbour/internal/settings/settingstest"
 )
 
 func TestGitHubConnector(t *testing.T) {
@@ -59,16 +61,16 @@ func TestGitHubConnector(t *testing.T) {
 	gh = httptest.NewServer(mux)
 	defer gh.Close()
 
-	e := newEnv(t, nil)
+	e := newEnv(t, "")
 	ctx := context.Background()
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	sealer, _ := crypto.NewSealer(make([]byte, 32))
-	publicURL, _ := url.Parse(e.url)
-	svc := &github.Service{Pool: e.pool, Sealer: sealer, RedirectURL: e.url + "/auth/github/callback", WebURL: gh.URL, APIURL: gh.URL,
-		Config: &config.GitHub{AppID: "1", Slug: "harbour", ClientID: "id", ClientSecret: "s", WebhookSecret: "hook", PrivateKey: key}}
-	appsSvc := &apps.Service{Pool: e.pool, Sealer: sealer, Zone: "apps.test", PublicURL: publicURL, RepoAccess: svc.RepoAccess}
-	engine := &rollout.Engine{Pool: e.pool, Apps: appsSvc, Registry: config.Registry{Prefix: "r.test"}, GitHubSource: svc.CloneSource}
-	h, err := New(Deps{DB: e.pool, Auth: e.auth, Apps: appsSvc, Rollout: engine, GitHub: svc, PublicURL: publicURL, Dist: fstest.MapFS{"index.html": {Data: []byte("x")}}})
+	ghApp := &config.GitHub{AppID: "1", Slug: "harbour", ClientID: "id", ClientSecret: "s", WebhookSecret: "hook", PrivateKey: key}
+	svc := &github.Service{Pool: e.pool, Sealer: sealer, WebURL: gh.URL, APIURL: gh.URL, Config: func() *config.GitHub { return ghApp }}
+	store := settingstest.Store(t, e.pool, sealer, e.url, func(s *settings.Settings) { s.Builds.Registry = "r.test" })
+	appsSvc := &apps.Service{Pool: e.pool, Sealer: sealer, Config: store, RepoAccess: svc.RepoAccess}
+	engine := &rollout.Engine{Pool: e.pool, Apps: appsSvc, GitHubSource: svc.CloneSource}
+	h, err := New(Deps{DB: e.pool, Auth: e.auth, Apps: appsSvc, Rollout: engine, GitHub: svc, Settings: store, Dist: fstest.MapFS{"index.html": {Data: []byte("x")}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,14 +106,13 @@ func TestGitHubConnector(t *testing.T) {
 		t.Fatalf("%+v after %d refreshes", repos, refreshes)
 	}
 
-	var node string
-	if err := e.pool.QueryRow(ctx, `INSERT INTO nodes (name, token_hash) VALUES ('n', sha256('n')) RETURNING id`).Scan(&node); err != nil {
+	if _, err := e.pool.Exec(ctx, `INSERT INTO nodes (name, token_hash, last_seen_at) VALUES ('n', sha256('n'), now())`); err != nil {
 		t.Fatal(err)
 	}
 	create := func(repo int, sub string) (int, string) {
 		body, _ := json.Marshal(map[string]any{
 			"name": sub, "subdomain": sub, "sourceType": "github", "githubRepoId": repo, "gitBranch": "main", "autoDeploy": true, "dockerfilePath": "Dockerfile",
-			"containerPort": 80, "memoryMb": 64, "cpuMillis": 100, "strategy": "sequential", "failurePolicy": "abort", "healthPath": "/", "healthTimeout": 5, "nodeIds": []string{node}})
+			"containerPort": 80, "healthPath": "/", "multiServer": true})
 		req, _ := http.NewRequest("POST", e.url+"/api/apps", bytes.NewReader(body))
 		req.Header.Set("Origin", e.url)
 		res, err := b.Do(req)

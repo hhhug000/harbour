@@ -8,34 +8,29 @@ package rollout
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"path/filepath"
 	"time"
 
 	"github.com/hhhug000/harbour/internal/apperr"
 	"github.com/hhhug000/harbour/internal/apps"
-	"github.com/hhhug000/harbour/internal/config"
-	"github.com/hhhug000/harbour/internal/source"
+	"github.com/hhhug000/harbour/internal/settings"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Engine struct {
-	Pool     *pgxpool.Pool
-	Apps     *apps.Service
-	Registry config.Registry
-	Build    config.Build
-	Git      *source.Git
-	DataDir  string
+	Pool    *pgxpool.Pool
+	Apps    *apps.Service
+	DataDir string
 	// GitHubSource returns a clone URL and a short-lived token for an app.
 	GitHubSource func(ctx context.Context, appID string) (cloneURL, token string, err error)
-	Drain        time.Duration // how long old containers keep running after a switch
-	ClaimTimeout time.Duration // how long a step waits for its server
 }
 
-// settings is the part of an app's configuration a deployment is pinned to.
-type settings struct {
+func (e *Engine) config() *settings.Current { return e.Apps.Config.Get() }
+
+// frozen is the part of an app's configuration a deployment is pinned to.
+type frozen struct {
 	NodeIDs       []string `json:"nodeIds"`
 	Strategy      string   `json:"strategy"`
 	SoakSeconds   int      `json:"soakSeconds"`
@@ -45,6 +40,8 @@ type settings struct {
 	ContainerPort int      `json:"containerPort"`
 	MemoryMB      int64    `json:"memoryMb"`
 	CPUMillis     int64    `json:"cpuMillis"`
+	PIDs          int64    `json:"pids"`
+	LogMB         int      `json:"logMb"`
 	Dockerfile    string   `json:"dockerfile"`
 }
 
@@ -62,27 +59,28 @@ type Request struct {
 // Enqueue checks permission and adds a deployment to the queue.
 func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, error) {
 	var (
-		s                     settings
+		s                     frozen
+		multi                 bool
 		ownerUser, ownerOrg   *string
 		subdomain, sourceType string
 		deleting              bool
 		imageRef, digest, sha *string
 		message               *string
 	)
+	c := e.config()
+	s.PIDs, s.LogMB = int64(c.Limits.PIDs), c.Limits.LogMB
 	err := tx.QueryRow(ctx, `
-		SELECT owner_user_id, owner_org_id, subdomain, source_type, deleting_at IS NOT NULL, strategy, canary_soak_seconds, failure_policy,
-		       healthcheck_path, healthcheck_timeout_s, container_port, memory_mb, cpu_millis, dockerfile_path
-		FROM apps WHERE id = $1 FOR UPDATE`, r.AppID).
-		Scan(&ownerUser, &ownerOrg, &subdomain, &sourceType, &deleting, &s.Strategy, &s.SoakSeconds, &s.FailurePolicy,
+		SELECT owner_user_id, owner_org_id, subdomain, source_type, deleting_at IS NOT NULL, multi_server,
+		       coalesce(strategy, $2), coalesce(canary_soak_seconds, $3), coalesce(failure_policy, $4),
+		       healthcheck_path, coalesce(healthcheck_timeout_s, $5), container_port, coalesce(memory_mb, $6), coalesce(cpu_millis, $7), dockerfile_path
+		FROM apps WHERE id = $1 FOR UPDATE`, r.AppID, c.Rollout.Strategy, c.Rollout.SoakSeconds, c.Rollout.FailurePolicy,
+		c.Limits.HealthTimeout, c.Limits.MemoryMB, c.Limits.CPUMillis).
+		Scan(&ownerUser, &ownerOrg, &subdomain, &sourceType, &deleting, &multi, &s.Strategy, &s.SoakSeconds, &s.FailurePolicy,
 			&s.HealthPath, &s.HealthTimeout, &s.ContainerPort, &s.MemoryMB, &s.CPUMillis, &s.Dockerfile)
 	if err != nil {
 		return "", apperr.FromDB(err)
 	}
-	rows, err := tx.Query(ctx, `SELECT node_id::text FROM app_nodes WHERE app_id = $1 ORDER BY position`, r.AppID)
-	if err != nil {
-		return "", err
-	}
-	if s.NodeIDs, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+	if s.NodeIDs, err = place(ctx, tx, r.AppID, multi); err != nil {
 		return "", err
 	}
 	if r.Kind != "teardown" {
@@ -90,7 +88,7 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 			return "", apperr.Conflict("this app is being deleted")
 		}
 		if len(s.NodeIDs) == 0 {
-			return "", apperr.Conflict("choose at least one server first")
+			return "", apperr.Conflict("no server is available for this project; ask an administrator")
 		}
 		// Grants may have been withdrawn since the app was created.
 		if err := e.Apps.CheckName(ctx, tx, ownerUser, ownerOrg, subdomain, r.AppID); err != nil {
@@ -102,8 +100,8 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 	}
 	switch r.Kind {
 	case "deploy":
-		if e.Registry.Prefix == "" {
-			return "", apperr.Conflict("no image registry is configured (HARBOUR_REGISTRY)")
+		if c.Builds.Registry == "" {
+			return "", apperr.Conflict("no image registry is set up; ask an administrator")
 		}
 		if sourceType == "zip" && !r.Upload {
 			return "", apperr.Conflict("upload a ZIP file to deploy this app")
@@ -118,7 +116,7 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 			return "", apperr.Conflict("that deployment did not produce an image")
 		}
 	}
-	frozen, err := json.Marshal(s)
+	config, err := json.Marshal(s)
 	if err != nil {
 		return "", err
 	}
@@ -126,12 +124,53 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 	err = tx.QueryRow(ctx, `
 		INSERT INTO deployments (app_id, number, kind, trigger, triggered_by, commit_sha, commit_message, image_ref, image_digest, config)
 		SELECT $1, coalesce(max(number), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9 FROM deployments WHERE app_id = $1
-		RETURNING id`, r.AppID, r.Kind, r.Trigger, r.UserID, sha, message, imageRef, digest, frozen).Scan(&id)
+		RETURNING id`, r.AppID, r.Kind, r.Trigger, r.UserID, sha, message, imageRef, digest, config).Scan(&id)
 	if err != nil {
 		return "", err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO jobs (app_id, deployment_id) VALUES ($1, $2)`, r.AppID, id)
 	return id, err
+}
+
+// place chooses servers: the ones an administrator pinned the app to, or else
+// those that take apps and are online. An app that must not be split gets one
+// server and stays there while it can.
+func place(ctx context.Context, tx pgx.Tx, appID string, multi bool) ([]string, error) {
+	rows, err := tx.Query(ctx, `
+		WITH pinned AS (SELECT node_id, position FROM app_nodes WHERE app_id = $1),
+		eligible AS (
+		  SELECT node_id AS id, position FROM pinned
+		  UNION ALL
+		  SELECT id, position FROM nodes
+		  WHERE NOT EXISTS (SELECT 1 FROM pinned) AND accepts_apps AND disabled_at IS NULL AND last_seen_at > now() - interval '45 seconds')
+		SELECT e.id::text FROM eligible e
+		ORDER BY
+		  CASE WHEN NOT $2 THEN (SELECT count(*) FROM app_instances WHERE app_id = $1 AND node_id = e.id AND state = 'live') END DESC,
+		  CASE WHEN NOT $2 THEN
+		    (SELECT count(*) FROM app_instances WHERE node_id = e.id AND state = 'live') +
+		    (SELECT count(*) FROM deployments WHERE finished_at IS NULL AND app_id <> $1 AND config->'nodeIds' ? e.id::text) END,
+		  e.position, e.id
+		LIMIT CASE WHEN NOT $2 THEN 1 END`, appID, multi)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.AppendRows([]string{}, rows, pgx.RowTo[string])
+}
+
+// LogNodes lists the servers that have, or are about to have, containers of an app.
+func (e *Engine) LogNodes(ctx context.Context, appID string) (map[string]string, error) {
+	rows, err := e.Pool.Query(ctx, `
+		SELECT id::text, name FROM nodes WHERE id IN (
+		  SELECT node_id FROM app_instances WHERE app_id = $1
+		  UNION SELECT s.node_id FROM deployment_steps s JOIN deployments d ON d.id = s.deployment_id
+		  WHERE d.app_id = $1 AND d.finished_at IS NULL AND s.kind = 'start')`, appID)
+	if err != nil {
+		return nil, err
+	}
+	nodes := map[string]string{}
+	var id, name string
+	_, err = pgx.ForEachRow(rows, []any{&id, &name}, func() error { nodes[id] = name; return nil })
+	return nodes, err
 }
 
 // Submit is Enqueue in its own transaction.
@@ -255,7 +294,5 @@ func (e *Engine) contextPath(id string) string {
 	return filepath.Join(e.DataDir, "sources", id+".tar.gz")
 }
 
-var errGone = apperr.New(http.StatusGone, "this step is no longer wanted")
-
-// IsGone reports whether an agent should drop its step.
-func IsGone(err error) bool { return errors.Is(err, errGone) }
+// ErrGone tells an agent to drop what it is doing.
+var ErrGone = apperr.New(http.StatusGone, "this step is no longer wanted")

@@ -20,16 +20,19 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-type appHandler struct{ Deps }
+type appHandler struct {
+	Deps
+	auth *authHandler
+}
 
 func (h *appHandler) register(r *gin.RouterGroup) {
-	r.GET("/nodes", func(c *gin.Context) { v, err := h.Apps.Nodes(c.Request.Context()); respond(c, v, err) })
 	r.GET("/orgs", func(c *gin.Context) {
 		v, err := h.Apps.Orgs(c.Request.Context(), currentUser(c))
 		respond(c, v, err)
 	})
 	r.GET("/zone", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"zone": h.Apps.Zone, "maxUploadMb": h.MaxUploadBytes >> 20})
+		s := h.Settings.Get()
+		c.JSON(http.StatusOK, gin.H{"zone": s.General.AppsDomain, "maxUploadMb": s.Builds.MaxUploadMB})
 	})
 	r.GET("/apps", func(c *gin.Context) {
 		v, err := h.Apps.List(c.Request.Context(), currentUser(c))
@@ -48,6 +51,7 @@ func (h *appHandler) register(r *gin.RouterGroup) {
 		respond(c, v, err)
 	})
 	r.PATCH("/apps/:id/env", h.changeEnv)
+	r.GET("/apps/:id/logs", h.logs)
 	r.GET("/apps/:id/deployments", func(c *gin.Context) {
 		if a, ok := h.app(c); ok {
 			v, err := h.Rollout.List(c.Request.Context(), a.ID)
@@ -164,6 +168,7 @@ func (h *appHandler) upload(c *gin.Context) {
 		fail(c, err)
 		return
 	}
+	b := h.Settings.Get().Builds
 	tmp, err := os.CreateTemp(filepath.Join(h.Rollout.DataDir, "sources"), "upload-")
 	if err != nil {
 		fail(c, err)
@@ -171,13 +176,13 @@ func (h *appHandler) upload(c *gin.Context) {
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
-	size, err := io.Copy(tmp, http.MaxBytesReader(c.Writer, c.Request.Body, h.MaxUploadBytes))
+	size, err := io.Copy(tmp, http.MaxBytesReader(c.Writer, c.Request.Body, b.MaxUploadMB<<20))
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
-		err = apperr.New(http.StatusRequestEntityTooLarge, "the file is larger than %d MB", h.MaxUploadBytes>>20)
+		err = apperr.New(http.StatusRequestEntityTooLarge, "the file is larger than %d MB", b.MaxUploadMB)
 	}
 	if err == nil {
-		if err = source.CheckZip(tmp, size, source.DefaultLimits); errors.Is(err, source.ErrBadZip) || errors.Is(err, zip.ErrFormat) {
+		if err = source.CheckZip(tmp, size, source.Limits{Bytes: b.MaxSourceMB << 20, Files: b.MaxSourceFiles}); errors.Is(err, source.ErrBadZip) || errors.Is(err, zip.ErrFormat) {
 			err = apperr.Invalid("%v", err)
 		}
 	}

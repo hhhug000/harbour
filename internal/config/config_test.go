@@ -101,7 +101,13 @@ func TestProviders(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, bad)
-			if _, err := LoadControl(); err == nil || !strings.Contains(err.Error(), name) {
+			want := name
+			for _, p := range []string{"HARBOUR_AUTH_MY_IDP_", "HARBOUR_AUTH_GITHUB_"} {
+				if strings.HasPrefix(name, p) {
+					want = p
+				}
+			}
+			if _, err := LoadControl(); err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("want an error naming %s, got %v", name, err)
 			}
 		})

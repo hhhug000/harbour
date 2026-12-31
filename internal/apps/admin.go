@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,12 +26,15 @@ type Node struct {
 	IsBuilder     bool       `json:"isBuilder"`
 	LastSeenAt    *time.Time `json:"lastSeenAt"`
 	Online        bool       `json:"online"`
+	AcceptsApps   bool       `json:"acceptsApps"`
+	Apps          int        `json:"apps"` // running here
 }
 
 func (s *Service) Nodes(ctx context.Context) ([]Node, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT id, name, host(advertise_addr), is_builder, last_seen_at, coalesce(last_seen_at > now() - interval '45 seconds', false)
-		FROM nodes ORDER BY name`)
+		SELECT id, name, host(advertise_addr), is_builder, last_seen_at, coalesce(last_seen_at > now() - interval '45 seconds', false),
+		       accepts_apps, (SELECT count(*) FROM app_instances WHERE node_id = nodes.id AND state = 'live')
+		FROM nodes ORDER BY position, name`)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +60,8 @@ func (s *Service) CreateNode(ctx context.Context, name string, builder bool) (st
 		return "", apperr.Invalid("a server name may use letters, digits, dots, hyphens and underscores")
 	}
 	token := newToken()
-	_, err := s.Pool.Exec(ctx, `INSERT INTO nodes (name, token_hash, is_builder) VALUES ($1, $2, $3)`, name, hash(token), builder)
+	_, err := s.Pool.Exec(ctx, `
+		INSERT INTO nodes (name, token_hash, is_builder, position) SELECT $1, $2, $3, coalesce(max(position), 0) + 1 FROM nodes`, name, hash(token), builder)
 	return token, apperr.FromDB(err)
 }
 
@@ -68,8 +74,18 @@ func (s *Service) RotateNodeToken(ctx context.Context, id string) (string, error
 	return token, err
 }
 
-func (s *Service) SetBuilder(ctx context.Context, id string, builder bool) error {
-	return s.one(ctx, `UPDATE nodes SET is_builder = $2 WHERE id::text = $1`, id, builder)
+func (s *Service) UpdateNode(ctx context.Context, id, name string, builder, acceptsApps bool) error {
+	if !nodeName.MatchString(name) {
+		return apperr.Invalid("a server name may use letters, digits, dots, hyphens and underscores")
+	}
+	return s.one(ctx, `UPDATE nodes SET name = $2, is_builder = $3, accepts_apps = $4 WHERE id::text = $1`, id, name, builder, acceptsApps)
+}
+
+// OrderNodes sets the order in which rollouts visit the servers.
+func (s *Service) OrderNodes(ctx context.Context, ids []string) error {
+	_, err := s.Pool.Exec(ctx, `
+		UPDATE nodes SET position = t.i FROM unnest($1::text[]) WITH ORDINALITY AS t(id, i) WHERE nodes.id::text = t.id`, ids)
+	return err
 }
 
 func (s *Service) DeleteNode(ctx context.Context, id string) error {
@@ -82,7 +98,7 @@ func (s *Service) DeleteNode(ctx context.Context, id string) error {
 			return err
 		}
 		if busy {
-			return apperr.Conflict("apps still use this server")
+			return apperr.Conflict("projects still run on this server or are pinned to it: stop placing projects here, then redeploy them")
 		}
 		for _, q := range []string{
 			`DELETE FROM app_instances WHERE node_id::text = $1`,
@@ -102,10 +118,10 @@ func (s *Service) DeleteNode(ctx context.Context, id string) error {
 
 // EnsureNodes creates servers named in the configuration, as builders.
 func (s *Service) EnsureNodes(ctx context.Context, tokens map[string]string) error {
-	for name, token := range tokens {
+	for _, name := range slices.Sorted(maps.Keys(tokens)) {
 		if _, err := s.Pool.Exec(ctx, `
-			INSERT INTO nodes (name, token_hash, is_builder) VALUES ($1, $2, true)
-			ON CONFLICT (name) DO UPDATE SET token_hash = excluded.token_hash`, name, hash(token)); err != nil {
+			INSERT INTO nodes (name, token_hash, is_builder, position) SELECT $1, $2, true, coalesce(max(position), 0) + 1 FROM nodes
+			ON CONFLICT (name) DO UPDATE SET token_hash = excluded.token_hash`, name, hash(tokens[name])); err != nil {
 			return err
 		}
 	}
@@ -149,7 +165,7 @@ func (s *Service) Grants(ctx context.Context) ([]Grant, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT g.id, g.label_pattern, g.user_id, g.org_id, coalesce(u.display_name, o.name)
 		FROM domain_acls g LEFT JOIN users u ON u.id = g.user_id LEFT JOIN orgs o ON o.id = g.org_id
-		WHERE g.zone = $1 ORDER BY 5, 2`, s.Zone)
+		WHERE g.zone = $1 ORDER BY 5, 2`, s.zone())
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +174,7 @@ func (s *Service) Grants(ctx context.Context) ([]Grant, error) {
 
 func (s *Service) CreateGrant(ctx context.Context, by auth.User, g Grant) error {
 	_, err := s.Pool.Exec(ctx, `INSERT INTO domain_acls (zone, label_pattern, user_id, org_id, created_by) VALUES ($1, $2, $3, $4, $5)`,
-		s.Zone, strings.ToLower(strings.TrimSpace(g.Pattern)), g.UserID, g.OrgID, by.ID)
+		s.zone(), strings.ToLower(strings.TrimSpace(g.Pattern)), g.UserID, g.OrgID, by.ID)
 	return apperr.FromDB(err)
 }
 
@@ -189,7 +205,7 @@ func (s *Service) Reserve(ctx context.Context, name string) error {
 }
 
 func (s *Service) Unreserve(ctx context.Context, name string) error {
-	if host := s.PublicURL.Hostname(); name+"."+s.Zone == host {
+	if host := s.Config.Get().PublicURL.Hostname(); name+"."+s.zone() == host {
 		return apperr.Conflict("the dashboard uses this name")
 	}
 	return s.one(ctx, `DELETE FROM reserved_names WHERE label = $1`, name)

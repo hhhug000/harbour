@@ -134,7 +134,7 @@ type deployment struct {
 	id, appID, kind, status string
 	outcome                 *string
 	cancel                  bool
-	s                       settings
+	s                       frozen
 }
 
 type step struct {
@@ -496,7 +496,7 @@ func (e *Engine) remote(ctx context.Context, d deployment, s step) error {
 			    started_at = now(), lease_until = NULL, error = CASE WHEN attempt < max_attempts THEN NULL ELSE 'the server stopped responding' END
 			  WHERE id = $1 AND state = 'running' AND lease_until < now())
 			SELECT s.state, s.error, s.state = 'ready' AND s.started_at < now() - $2::interval, d.cancel_requested AND d.outcome IS NULL
-			FROM deployment_steps s JOIN deployments d ON d.id = s.deployment_id WHERE s.id = $1`, s.ID, e.ClaimTimeout).
+			FROM deployment_steps s JOIN deployments d ON d.id = s.deployment_id WHERE s.id = $1`, s.ID, time.Duration(e.config().Rollout.OfflineSeconds)*time.Second).
 			Scan(&state, &message, &unclaimed, &cancelled)
 		if err != nil {
 			return internal(err)
@@ -536,6 +536,8 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 	if err := e.Pool.QueryRow(ctx, `SELECT source_type, git_url, git_branch FROM apps WHERE id = $1`, d.appID).Scan(&sourceType, &gitURL, &branch); err != nil {
 		return internal(err)
 	}
+	c := e.config()
+	limits := source.Limits{Bytes: c.Builds.MaxSourceMB << 20, Files: c.Builds.MaxSourceFiles}
 	var info source.Info
 	if sourceType == "zip" {
 		f, err := os.Open(e.UploadPath(d.id))
@@ -547,7 +549,7 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 		if err != nil {
 			return internal(err)
 		}
-		if info, err = source.PackZip(out, f, st.Size(), d.s.Dockerfile, d.s.ContainerPort, source.DefaultLimits); err != nil {
+		if info, err = source.PackZip(out, f, st.Size(), d.s.Dockerfile, d.s.ContainerPort, limits); err != nil {
 			return err
 		}
 	} else {
@@ -572,7 +574,7 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 			name = *branch
 		}
 		say("Cloning " + repo)
-		commit, err := e.Git.Clone(ctx, filepath.Join(dir, "src"), repo, name, "", token, say)
+		commit, err := (&source.Git{AllowPrivate: c.AllowPrivate}).Clone(ctx, filepath.Join(dir, "src"), repo, name, "", token, say)
 		if err != nil {
 			return err
 		}
@@ -580,7 +582,7 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 		if _, err := e.Pool.Exec(ctx, `UPDATE deployments SET commit_sha = $2, commit_message = $3 WHERE id = $1`, d.id, commit.SHA, commit.Message); err != nil {
 			return internal(err)
 		}
-		if info, err = source.PackDir(out, filepath.Join(dir, "src"), d.s.Dockerfile, d.s.ContainerPort, source.DefaultLimits); err != nil {
+		if info, err = source.PackDir(out, filepath.Join(dir, "src"), d.s.Dockerfile, d.s.ContainerPort, limits); err != nil {
 			return err
 		}
 	}

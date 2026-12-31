@@ -5,18 +5,30 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hhhug000/harbour/internal/apperr"
 	"github.com/hhhug000/harbour/internal/auth"
+	"github.com/hhhug000/harbour/internal/settings"
 )
 
 type authHandler struct {
-	svc    *auth.Service
-	origin string
-	secure bool
+	svc      *auth.Service
+	settings *settings.Store
 }
+
+// base is the dashboard address this browser uses: the one in the settings,
+// or the one from the stack, which keeps working after a change.
+func (h *authHandler) base(c *gin.Context) string {
+	if u, err := url.Parse(h.settings.InitialURL()); err == nil && strings.EqualFold(c.Request.Host, u.Host) {
+		return h.settings.InitialURL()
+	}
+	return h.settings.Get().General.PublicURL
+}
+
+func (h *authHandler) secure(c *gin.Context) bool { return strings.HasPrefix(h.base(c), "https://") }
 
 // register adds the login routes and returns the group for signed-in users.
 func (h *authHandler) register(r *gin.Engine, api *gin.RouterGroup) *gin.RouterGroup {
@@ -37,7 +49,7 @@ func (h *authHandler) register(r *gin.Engine, api *gin.RouterGroup) *gin.RouterG
 }
 
 func (h *authHandler) setCookie(c *gin.Context, name, value string, age time.Duration) {
-	if h.secure {
+	if h.secure(c) {
 		// The prefix makes browsers refuse a copy set by a hosted app for the
 		// shared parent domain. It needs Secure, which plain localhost lacks.
 		name = "__Host-" + name
@@ -48,12 +60,12 @@ func (h *authHandler) setCookie(c *gin.Context, name, value string, age time.Dur
 	}
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name: name, Value: value, Path: "/", MaxAge: maxAge,
-		Secure: h.secure, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: h.secure(c), HttpOnly: true, SameSite: http.SameSiteLaxMode,
 	})
 }
 
 func (h *authHandler) cookie(c *gin.Context, name string) string {
-	if h.secure {
+	if h.secure(c) {
 		name = "__Host-" + name
 	}
 	ck, err := c.Request.Cookie(name)
@@ -78,7 +90,7 @@ func (h *authHandler) sameOrigin(c *gin.Context) {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return
 	}
-	if c.GetHeader("Origin") != h.origin {
+	if c.GetHeader("Origin") != h.base(c) {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "request did not come from the dashboard"})
 	}
 }
@@ -139,7 +151,7 @@ func loginFailed(c *gin.Context, provider string, err error) {
 
 func (h *authHandler) login(c *gin.Context) {
 	noStore(c)
-	location, flow, err := h.svc.Begin(c.Param("provider"), "")
+	location, flow, err := h.svc.Begin(c.Param("provider"), "", h.base(c))
 	if err != nil {
 		loginFailed(c, c.Param("provider"), err)
 		return
@@ -149,7 +161,7 @@ func (h *authHandler) login(c *gin.Context) {
 }
 
 func (h *authHandler) link(c *gin.Context) {
-	location, flow, err := h.svc.Begin(c.Param("provider"), currentUser(c).ID)
+	location, flow, err := h.svc.Begin(c.Param("provider"), currentUser(c).ID, h.base(c))
 	if errors.Is(err, auth.ErrUnknownProvider) {
 		fail(c, err)
 		return
@@ -193,7 +205,7 @@ func (h *authHandler) callback(c *gin.Context) {
 			slog.Error("could not revoke the previous session", "error", err)
 		}
 	}
-	h.setCookie(c, sessionCookie, token, auth.SessionLifetime)
+	h.setCookie(c, sessionCookie, token, h.settings.Get().SessionLifetime())
 	slog.Info("signed in", "provider", provider, "user", userID)
 	c.Redirect(http.StatusSeeOther, "/")
 }

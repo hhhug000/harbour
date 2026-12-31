@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/hhhug000/harbour/internal/agent"
 	"github.com/hhhug000/harbour/internal/api"
+	"github.com/hhhug000/harbour/internal/applogs"
 	"github.com/hhhug000/harbour/internal/apps"
 	"github.com/hhhug000/harbour/internal/auth"
 	"github.com/hhhug000/harbour/internal/config"
@@ -38,13 +40,15 @@ import (
 	"github.com/hhhug000/harbour/internal/github"
 	"github.com/hhhug000/harbour/internal/rollout"
 	"github.com/hhhug000/harbour/internal/router"
-	"github.com/hhhug000/harbour/internal/source"
+	"github.com/hhhug000/harbour/internal/settings"
+	"github.com/hhhug000/harbour/internal/settings/settingstest"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type world struct {
 	t         *testing.T
 	pool      *pgxpool.Pool
+	store     *settings.Store
 	engine    *rollout.Engine
 	control   *httptest.Server
 	front     *httptest.Server
@@ -71,18 +75,19 @@ func setup(t *testing.T) *world {
 	w.control = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) { handler.ServeHTTP(rw, r) }))
 	publicURL, _ := url.Parse(w.control.URL)
 	sealer, _ := crypto.NewSealer(make([]byte, 32))
-	appsSvc := &apps.Service{Pool: w.pool, Sealer: sealer, Zone: "apps.test", PublicURL: publicURL}
-	w.engine = &rollout.Engine{
-		Pool: w.pool, Apps: appsSvc, Registry: config.Registry{Prefix: registry}, DataDir: t.TempDir(),
-		Build: config.Build{MemoryMB: 1024, CPUMillis: 2000, PIDs: 1024, TimeoutMinutes: 3},
-		Git:   &source.Git{AllowPrivate: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}},
-		Drain: time.Second, ClaimTimeout: 4 * time.Second,
-	}
-	authSvc := auth.New(w.pool, sealer, config.Control{PublicURL: publicURL})
+	store := settingstest.Store(t, w.pool, sealer, w.control.URL, func(s *settings.Settings) {
+		s.Builds.Registry, s.Builds.AllowPrivate = registry, []string{"127.0.0.0/8"}
+		s.Rollout.DrainSeconds, s.Rollout.OfflineSeconds = 1, 4
+		s.Limits.MemoryMB, s.Limits.CPUMillis, s.Limits.HealthTimeout = 64, 500, 20
+	})
+	w.store = store
+	appsSvc := &apps.Service{Pool: w.pool, Sealer: sealer, Config: store}
+	w.engine = &rollout.Engine{Pool: w.pool, Apps: appsSvc, DataDir: t.TempDir()}
+	authSvc := auth.New(w.pool, sealer, store, config.Control{})
 	var err error
 	handler, err = api.New(api.Deps{
-		DB: w.pool, Auth: authSvc, Apps: appsSvc, Rollout: w.engine, GitHub: &github.Service{}, PublicURL: publicURL,
-		RouterToken: "router", MaxUploadBytes: 10 << 20, Dist: fstest.MapFS{"index.html": {}},
+		DB: w.pool, Auth: authSvc, Apps: appsSvc, Rollout: w.engine, GitHub: &github.Service{}, Settings: store, Logs: applogs.NewHub(),
+		RouterToken: "router", Dist: fstest.MapFS{"index.html": {}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -208,13 +213,9 @@ func (w *world) call(method, path string, in, out any) {
 }
 
 func (w *world) settings(name string) map[string]any {
-	ids := []string{}
-	for _, n := range w.nodes {
-		ids = append(ids, n.ID)
-	}
 	return map[string]any{
-		"name": name, "subdomain": name, "sourceType": "zip", "dockerfilePath": "Dockerfile", "containerPort": 80, "memoryMb": 64, "cpuMillis": 500,
-		"strategy": "sequential", "soakSeconds": 0, "failurePolicy": "rollback", "healthPath": "/", "healthTimeout": 20, "nodeIds": ids, "autoDeploy": true,
+		"name": name, "subdomain": name, "sourceType": "zip", "dockerfilePath": "Dockerfile", "containerPort": 80,
+		"healthPath": "/", "multiServer": true, "autoDeploy": true,
 	}
 }
 
@@ -416,10 +417,8 @@ func TestRolloutLifecycle(t *testing.T) {
 	w.waitFor(again.ID, "succeeded")
 	w.serves(app, "v1", "v1", "v1")
 
-	// Dropping servers removes the app from them.
-	s := w.settings("site")
-	s["nodeIds"] = []string{w.nodes[2].ID}
-	w.call("PUT", "/api/apps/"+app, s, nil)
+	// An administrator pins it to one server, which removes it from the others.
+	w.call("PUT", "/api/apps/"+app+"/overrides", map[string]any{"nodeIds": []string{w.nodes[2].ID}}, nil)
 	stop = w.load(host)
 	w.waitFor(w.upload(app, page("v3")), "succeeded")
 	stop()
@@ -445,11 +444,11 @@ func TestRolloutLifecycle(t *testing.T) {
 func TestFailures(t *testing.T) {
 	t.Parallel()
 	w := setup(t)
-	s := w.settings("site")
-	s["healthTimeout"] = 5
-	app := w.create(s)
+	app := w.create(w.settings("site"))
+	w.call("PUT", "/api/apps/"+app+"/overrides", map[string]any{"healthTimeout": 5}, nil)
 	host := "site.apps.test"
-	w.waitFor(w.upload(app, page("v2")), "succeeded")
+	first := w.upload(app, page("v2"))
+	w.waitFor(first, "succeeded")
 
 	// A version that never becomes healthy never gets traffic.
 	stop := w.load(host)
@@ -464,11 +463,27 @@ func TestFailures(t *testing.T) {
 	stop()
 	w.serves(app, "v2", "v2", "v2")
 
-	// The same with abort leaves server 1 on the new version.
-	s["failurePolicy"] = "abort"
-	w.call("PUT", "/api/apps/"+app, s, nil)
+	// The same with abort leaves server 1 on the new version. Pinned servers
+	// are needed, however long they have been offline.
+	pins := []string{w.nodes[0].ID, w.nodes[1].ID, w.nodes[2].ID}
+	w.call("PUT", "/api/apps/"+app+"/overrides", map[string]any{"healthTimeout": 5, "failurePolicy": "abort", "nodeIds": pins}, nil)
 	w.waitFor(w.upload(app, page("v4")), "failed")
 	w.serves(app, "v4", "v2", "v2")
+
+	// Without pins, a server that has been away for a while is left out.
+	w.call("PUT", "/api/apps/"+app+"/overrides", map[string]any{}, nil)
+	if _, err := w.pool.Exec(context.Background(), `UPDATE nodes SET last_seen_at = now() - interval '1 minute' WHERE id = $1`, w.nodes[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	var again struct{ ID string }
+	w.call("POST", "/api/deployments/"+first+"/redeploy", nil, &again)
+	w.waitFor(again.ID, "succeeded")
+	time.Sleep(time.Second) // the router follows
+	for range 12 {
+		if _, body := w.get(host); body != "v2" {
+			t.Fatalf("traffic still reaches %q", body)
+		}
+	}
 
 	// Once the server is back, the next deployment evens things out.
 	w.startAgent(1)
@@ -479,9 +494,12 @@ func TestFailures(t *testing.T) {
 func TestCanaryAndRestart(t *testing.T) {
 	t.Parallel()
 	w := setup(t)
-	s := w.settings("canary")
-	s["strategy"], s["soakSeconds"] = "canary", 3
-	app := w.create(s)
+	app := w.create(w.settings("canary"))
+	canary := func(seconds int) {
+		w.call("PUT", "/api/settings/rollout", map[string]any{
+			"strategy": "canary", "soakSeconds": seconds, "failurePolicy": "rollback", "drainSeconds": 1, "offlineSeconds": 4}, nil)
+	}
+	canary(3)
 	w.call("PATCH", "/api/apps/"+app+"/env", map[string]any{"set": map[string]string{"GREETING": "from env"}}, nil)
 
 	// The control plane stops during the build and again during the rollout.
@@ -497,8 +515,7 @@ func TestCanaryAndRestart(t *testing.T) {
 	w.serves(app, "from env", "from env", "from env")
 
 	// Cancelling while the canary is watched puts the old version back.
-	s["soakSeconds"] = 60
-	w.call("PUT", "/api/apps/"+app, s, nil)
+	canary(60)
 	stop := w.load("canary.apps.test")
 	second := w.upload(app, page("new"))
 	w.waitStep(second, "soak", "running")
@@ -572,8 +589,7 @@ func TestSourcesAndPermissions(t *testing.T) {
 	if err := w.pool.QueryRow(ctx, `INSERT INTO users (display_name) VALUES ('eve') RETURNING id`).Scan(&user); err != nil {
 		t.Fatal(err)
 	}
-	publicURL, _ := url.Parse(w.control.URL)
-	eve := w.session(auth.New(w.pool, nil, config.Control{PublicURL: publicURL}), user)
+	eve := w.session(auth.New(w.pool, nil, w.store, config.Control{}), user)
 	expect := func(want int, method, path string, in any) {
 		t.Helper()
 		if got := w.callAs(eve, method, path, in, nil); got != want {
@@ -590,7 +606,11 @@ func TestSourcesAndPermissions(t *testing.T) {
 	expect(404, "GET", "/api/apps/"+app, nil)
 	expect(404, "POST", "/api/apps/"+app+"/deploy", nil)
 	expect(404, "GET", "/api/deployments/"+id+"/events", nil)
+	expect(404, "GET", "/api/apps/"+app+"/logs", nil)
 	expect(403, "GET", "/api/users", nil)
+	expect(403, "GET", "/api/settings", nil)
+	expect(403, "GET", "/api/nodes", nil)
+	expect(403, "PUT", "/api/apps/"+app+"/overrides", map[string]any{})
 	expect(403, "POST", "/api/nodes", map[string]any{"name": "rogue"})
 
 	// Withdrawing the grant stops further deployments.
@@ -606,4 +626,114 @@ func TestSourcesAndPermissions(t *testing.T) {
 	if got := w.callAs(w.cookie, "POST", "/api/apps/"+zipApp+"/upload", site(map[string]string{"../evil": ""}), nil); got != 400 {
 		t.Errorf("malicious ZIP: %d", got)
 	}
+}
+
+// logLines follows an app's output until done says so.
+func (w *world) logLines(app string, done func(lines []string) bool) {
+	w.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", w.control.URL+"/api/apps/"+app+"/logs", nil)
+	req.Header.Set("Cookie", w.cookie)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var got []string
+	sc := bufio.NewScanner(res.Body)
+	sc.Buffer(nil, 16<<20)
+	for sc.Scan() {
+		raw, ok := strings.CutPrefix(sc.Text(), "data: ")
+		if !ok {
+			continue
+		}
+		var event struct {
+			Lines []struct {
+				Server, Stream, Line string
+				Number               int
+			}
+		}
+		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+			w.t.Fatal(err)
+		}
+		for _, l := range event.Lines {
+			got = append(got, fmt.Sprintf("%s #%d %s %s", l.Server, l.Number, l.Stream, l.Line))
+		}
+		if done(got) {
+			return
+		}
+	}
+	w.t.Fatalf("the log never got there; last lines: %v", got[max(0, len(got)-10):])
+}
+
+func has(lines []string, want ...string) bool {
+	for _, x := range want {
+		if !slices.Contains(lines, x) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestSingleServerAndLogs(t *testing.T) {
+	t.Parallel()
+	w := setup(t)
+	chatty := func(name string) []byte {
+		return site(map[string]string{"Dockerfile": "FROM nginx:alpine\nCMD [\"sh\", \"-c\", \"echo " + name + " out; echo " + name + " err >&2; seq 3000; echo end; exec nginx -g 'daemon off;'\"]"})
+	}
+	s := w.settings("solo")
+	s["multiServer"] = false
+	solo := w.create(s)
+	first := w.upload(solo, chatty("one"))
+	w.waitFor(first, "succeeded")
+	where := func(app string) string {
+		var a apps.App
+		w.call("GET", "/api/apps/"+app, nil, &a)
+		if len(a.Live) != 1 {
+			t.Fatalf("runs on %d servers", len(a.Live))
+		}
+		return a.Live[0].NodeName
+	}
+	home := where(solo)
+
+	// The next app that must not be split goes to an emptier server.
+	s = w.settings("other")
+	s["multiServer"] = false
+	other := w.create(s)
+	w.waitFor(w.upload(other, page("other")), "succeeded")
+	if got := where(other); got == home {
+		t.Fatalf("both apps went to %s", got)
+	}
+
+	// The log shows the newest lines first loaded, then follows a deployment
+	// into its new container, on the same server.
+	second := ""
+	w.logLines(solo, func(lines []string) bool {
+		if second == "" && has(lines, home+" #1 stdout end") {
+			if has(lines, home+" #1 stdout 1") {
+				t.Error("the log was not limited to its last lines")
+			}
+			second = w.upload(solo, chatty("two"))
+		}
+		return second != "" && has(lines, home+" #2 stdout two out", home+" #2 stderr two err", home+" #2 stdout 1", home+" #2 stdout 3000", home+" #2 stdout end")
+	})
+	w.waitFor(second, "succeeded")
+	if got := where(solo); got != home {
+		t.Fatalf("the app moved from %s to %s", home, got)
+	}
+
+	// An agent that restarts picks the stream up again without repeating it.
+	i := slices.IndexFunc(w.nodes, func(n apps.Node) bool { return n.Name == home })
+	restarted := false
+	w.logLines(solo, func(lines []string) bool {
+		if !restarted && has(lines, home+" #2 stdout end") {
+			restarted = true
+			w.stopAgent(i)
+			w.startAgent(i)
+			out, _ := exec.Command("docker", "ps", "-q", "--filter", "label=harbour.app="+solo).Output()
+			exec.Command("docker", "exec", strings.TrimSpace(string(out)), "sh", "-c", "echo later > /proc/1/fd/1").Run()
+		}
+		return has(lines, home+" #2 stdout later") && strings.Count(strings.Join(lines, "\n"), "#2 stdout end") == 1
+	})
 }

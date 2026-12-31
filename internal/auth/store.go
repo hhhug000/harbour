@@ -70,7 +70,7 @@ func (s *Service) resolve(ctx context.Context, id Identity) (userID string, err 
 				return err
 			}
 		}
-		if !s.openSignup && !admin {
+		if !s.settings.Get().Login.OpenSignup && !admin {
 			return ErrSignupClosed
 		}
 		// Never match an existing account by email: providers differ in how
@@ -159,7 +159,7 @@ func (s *Service) StartSession(ctx context.Context, userID, userAgent, ip string
 	token := randomToken()
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO sessions (user_id, token_hash, user_agent, ip, expires_at) VALUES ($1, $2, $3, $4, $5)`,
-		userID, hashToken(token), nullable(userAgent), addr, time.Now().Add(SessionLifetime))
+		userID, hashToken(token), nullable(userAgent), addr, time.Now().Add(s.settings.Get().SessionLifetime()))
 	return token, err
 }
 
@@ -175,7 +175,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (User, error) 
 		FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
 		  AND s.last_seen_at > $2 AND u.disabled_at IS NULL`,
-		hashToken(token), time.Now().Add(-sessionIdle)).
+		hashToken(token), time.Now().Add(-s.settings.Get().SessionIdle())).
 		Scan(&u.ID, &u.Name, &u.Email, &u.IsAdmin, &u.SessionID, &stale)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, ErrNoSession
@@ -191,7 +191,7 @@ func (s *Service) Sessions(ctx context.Context, u User) ([]Session, error) {
 		SELECT id, user_agent, host(ip), created_at, last_seen_at, id = $2
 		FROM sessions
 		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now() AND last_seen_at > $3
-		ORDER BY last_seen_at DESC`, u.ID, u.SessionID, time.Now().Add(-sessionIdle))
+		ORDER BY last_seen_at DESC`, u.ID, u.SessionID, time.Now().Add(-s.settings.Get().SessionIdle()))
 	if err != nil {
 		return nil, err
 	}

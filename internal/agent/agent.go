@@ -66,6 +66,7 @@ const maxTasks = 4
 func (a *Agent) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	wg.Go(func() { a.serveLogs(ctx) })
 	slots := make(chan struct{}, maxTasks)
 	connected := false
 	for {

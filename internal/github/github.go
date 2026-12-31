@@ -31,12 +31,11 @@ import (
 )
 
 type Service struct {
-	Pool        *pgxpool.Pool
-	Sealer      *hcrypto.Sealer
-	Config      *config.GitHub // nil when GitHub is not set up
-	RedirectURL string
-	WebURL      string // https://github.com
-	APIURL      string // https://api.github.com
+	Pool   *pgxpool.Pool
+	Sealer *hcrypto.Sealer
+	Config func() *config.GitHub // returns nil when GitHub is not set up
+	WebURL string                // https://github.com
+	APIURL string                // https://api.github.com
 }
 
 var client = &http.Client{Timeout: 15 * time.Second}
@@ -47,36 +46,38 @@ var (
 	errNotLinked     = apperr.Conflict("link your GitHub account first")
 )
 
-func (s *Service) oauth() *oauth2.Config {
+func (s *Service) oauth(app *config.GitHub, base string) *oauth2.Config {
 	return &oauth2.Config{
-		ClientID: s.Config.ClientID, ClientSecret: s.Config.ClientSecret, RedirectURL: s.RedirectURL,
+		ClientID: app.ClientID, ClientSecret: app.ClientSecret, RedirectURL: base + "/auth/github/callback",
 		Endpoint: oauth2.Endpoint{AuthURL: s.WebURL + "/login/oauth/authorize", TokenURL: s.WebURL + "/login/oauth/access_token"},
 	}
 }
 
 type flow struct {
-	State, UserID, Verifier string
-	Expires                 time.Time
+	State, UserID, Verifier, Base string
+	Expires                       time.Time
 }
 
 const flowContext = "github-link-flow"
 
 // BeginLink returns the GitHub URL to visit and a cookie value for FinishLink.
-func (s *Service) BeginLink(userID string) (location, cookie string, err error) {
-	if s.Config == nil {
+func (s *Service) BeginLink(userID, base string) (location, cookie string, err error) {
+	app := s.Config()
+	if app == nil {
 		return "", "", errNotConfigured
 	}
-	f := flow{State: rand.Text(), UserID: userID, Verifier: oauth2.GenerateVerifier(), Expires: time.Now().Add(10 * time.Minute)}
+	f := flow{State: rand.Text(), UserID: userID, Verifier: oauth2.GenerateVerifier(), Base: base, Expires: time.Now().Add(10 * time.Minute)}
 	plain, err := json.Marshal(f)
 	if err != nil {
 		return "", "", err
 	}
-	return s.oauth().AuthCodeURL(f.State, oauth2.S256ChallengeOption(f.Verifier)),
+	return s.oauth(app, base).AuthCodeURL(f.State, oauth2.S256ChallengeOption(f.Verifier)),
 		base64.RawURLEncoding.EncodeToString(s.Sealer.Seal(plain, flowContext)), nil
 }
 
 func (s *Service) FinishLink(ctx context.Context, userID, cookie string, q url.Values) error {
-	if s.Config == nil {
+	app := s.Config()
+	if app == nil {
 		return errNotConfigured
 	}
 	var f flow
@@ -86,7 +87,7 @@ func (s *Service) FinishLink(ctx context.Context, userID, cookie string, q url.V
 		subtle.ConstantTimeCompare([]byte(f.State), []byte(q.Get("state"))) != 1 {
 		return ErrBadFlow
 	}
-	tok, err := s.oauth().Exchange(context.WithValue(ctx, oauth2.HTTPClient, client), q.Get("code"), oauth2.VerifierOption(f.Verifier))
+	tok, err := s.oauth(app, f.Base).Exchange(context.WithValue(ctx, oauth2.HTTPClient, client), q.Get("code"), oauth2.VerifierOption(f.Verifier))
 	if err != nil {
 		return fmt.Errorf("code exchange: %w", err)
 	}
@@ -150,10 +151,11 @@ type Status struct {
 }
 
 func (s *Service) Status(ctx context.Context, userID string) (Status, error) {
-	if s.Config == nil {
+	app := s.Config()
+	if app == nil {
 		return Status{}, nil
 	}
-	st := Status{Configured: true, InstallURL: s.WebURL + "/apps/" + url.PathEscape(s.Config.Slug) + "/installations/new"}
+	st := Status{Configured: true, InstallURL: s.WebURL + "/apps/" + url.PathEscape(app.Slug) + "/installations/new"}
 	err := s.Pool.QueryRow(ctx, `SELECT external_login FROM git_connectors WHERE user_id = $1 AND unlinked_at IS NULL`, userID).Scan(&st.Login)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
@@ -164,7 +166,8 @@ func (s *Service) Status(ctx context.Context, userID string) (Status, error) {
 // userToken returns a valid token for the user's connector, refreshing it
 // under a row lock because GitHub accepts each refresh token once.
 func (s *Service) userToken(ctx context.Context, userID string) (id, token string, err error) {
-	if s.Config == nil {
+	app := s.Config()
+	if app == nil {
 		return "", "", errNotConfigured
 	}
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
@@ -188,7 +191,7 @@ func (s *Service) userToken(ctx context.Context, userID string) (id, token strin
 		if err != nil {
 			return err
 		}
-		tok, err := s.oauth().TokenSource(context.WithValue(ctx, oauth2.HTTPClient, client), &oauth2.Token{RefreshToken: string(plain)}).Token()
+		tok, err := s.oauth(app, "").TokenSource(context.WithValue(ctx, oauth2.HTTPClient, client), &oauth2.Token{RefreshToken: string(plain)}).Token()
 		if err != nil {
 			return apperr.Conflict("GitHub no longer accepts this link; link your account again")
 		}
@@ -266,7 +269,8 @@ func (s *Service) RepoAccess(ctx context.Context, userID string, repoID int64) (
 // CloneSource returns the repository URL of an app and a token that can only
 // read that repository, for an hour.
 func (s *Service) CloneSource(ctx context.Context, appID string) (string, string, error) {
-	if s.Config == nil {
+	app := s.Config()
+	if app == nil {
 		return "", "", errNotConfigured
 	}
 	var installation, repo int64
@@ -279,7 +283,7 @@ func (s *Service) CloneSource(ctx context.Context, appID string) (string, string
 	if err != nil {
 		return "", "", err
 	}
-	jwt, err := s.appJWT()
+	jwt, err := appJWT(app)
 	if err != nil {
 		return "", "", err
 	}
@@ -304,16 +308,16 @@ func (s *Service) CloneSource(ctx context.Context, appID string) (string, string
 	return r.CloneURL, out.Token, err
 }
 
-func (s *Service) appJWT() (string, error) {
+func appJWT(app *config.GitHub) (string, error) {
 	now := time.Now()
 	enc := base64.RawURLEncoding
-	claims, err := json.Marshal(map[string]any{"iat": now.Add(-time.Minute).Unix(), "exp": now.Add(9 * time.Minute).Unix(), "iss": s.Config.AppID})
+	claims, err := json.Marshal(map[string]any{"iat": now.Add(-time.Minute).Unix(), "exp": now.Add(9 * time.Minute).Unix(), "iss": app.AppID})
 	if err != nil {
 		return "", err
 	}
 	unsigned := enc.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`)) + "." + enc.EncodeToString(claims)
 	sum := sha256.Sum256([]byte(unsigned))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, s.Config.PrivateKey, crypto.SHA256, sum[:])
+	sig, err := rsa.SignPKCS1v15(rand.Reader, app.PrivateKey, crypto.SHA256, sum[:])
 	return unsigned + "." + enc.EncodeToString(sig), err
 }
 
@@ -354,10 +358,11 @@ type Push struct {
 
 // ParseWebhook verifies a delivery. It returns nil for events to ignore.
 func (s *Service) ParseWebhook(event, signature string, body []byte) (*Push, error) {
-	if s.Config == nil {
+	app := s.Config()
+	if app == nil {
 		return nil, errNotConfigured
 	}
-	mac := hmac.New(sha256.New, []byte(s.Config.WebhookSecret))
+	mac := hmac.New(sha256.New, []byte(app.WebhookSecret))
 	mac.Write(body)
 	got, err := hex.DecodeString(strings.TrimPrefix(signature, "sha256="))
 	if err != nil || !hmac.Equal(got, mac.Sum(nil)) {

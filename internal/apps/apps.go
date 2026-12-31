@@ -15,38 +15,46 @@ import (
 	"github.com/hhhug000/harbour/internal/apperr"
 	"github.com/hhhug000/harbour/internal/auth"
 	"github.com/hhhug000/harbour/internal/crypto"
+	"github.com/hhhug000/harbour/internal/settings"
 	"github.com/hhhug000/harbour/internal/source"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Service struct {
-	Pool      *pgxpool.Pool
-	Sealer    *crypto.Sealer
-	Zone      string
-	PublicURL *url.URL
+	Pool   *pgxpool.Pool
+	Sealer *crypto.Sealer
+	Config *settings.Store
 	// RepoAccess confirms that a user can reach a GitHub repository.
 	RepoAccess func(ctx context.Context, userID string, repoID int64) (connectorID string, installationID int64, err error)
 }
 
+func (s *Service) zone() string { return s.Config.Get().General.AppsDomain }
+
 // Settings are the fields a user may set.
 type Settings struct {
-	Name           string   `json:"name"`
-	Subdomain      string   `json:"subdomain"`
-	GitURL         *string  `json:"gitUrl"`
-	GitBranch      *string  `json:"gitBranch"`
-	GitHubRepoID   *int64   `json:"githubRepoId"`
-	AutoDeploy     bool     `json:"autoDeploy"`
-	DockerfilePath string   `json:"dockerfilePath"`
-	ContainerPort  int      `json:"containerPort"`
-	MemoryMB       int      `json:"memoryMb"`
-	CPUMillis      int      `json:"cpuMillis"`
-	Strategy       string   `json:"strategy"`
-	SoakSeconds    int      `json:"soakSeconds"`
-	FailurePolicy  string   `json:"failurePolicy"`
-	HealthPath     string   `json:"healthPath"`
-	HealthTimeout  int      `json:"healthTimeout"`
-	NodeIDs        []string `json:"nodeIds"` // in rollout order
+	Name           string  `json:"name"`
+	Subdomain      string  `json:"subdomain"`
+	GitURL         *string `json:"gitUrl"`
+	GitBranch      *string `json:"gitBranch"`
+	GitHubRepoID   *int64  `json:"githubRepoId"`
+	AutoDeploy     bool    `json:"autoDeploy"`
+	DockerfilePath string  `json:"dockerfilePath"`
+	ContainerPort  int     `json:"containerPort"`
+	HealthPath     string  `json:"healthPath"`
+	MultiServer    bool    `json:"multiServer"`
+}
+
+// Overrides are an administrator's exceptions for one app. Nil values follow
+// the settings; without servers, Harbour chooses them.
+type Overrides struct {
+	MemoryMB      *int     `json:"memoryMb"`
+	CPUMillis     *int     `json:"cpuMillis"`
+	HealthTimeout *int     `json:"healthTimeout"`
+	Strategy      *string  `json:"strategy"`
+	SoakSeconds   *int     `json:"soakSeconds"`
+	FailurePolicy *string  `json:"failurePolicy"`
+	NodeIDs       []string `json:"nodeIds"` // in rollout order
 }
 
 type App struct {
@@ -61,7 +69,19 @@ type App struct {
 	Deleting    bool       `json:"deleting"`
 	CreatedAt   time.Time  `json:"createdAt"`
 	Live        []Instance `json:"live"`
-	LastStatus  *string    `json:"lastStatus"`
+	Owner       string     `json:"owner"`
+	Last        *Latest    `json:"last"`                // newest deployment
+	Overrides   *Overrides `json:"overrides,omitempty"` // for administrators
+}
+
+type Latest struct {
+	ID        string    `json:"id"`
+	Number    int       `json:"number"`
+	Status    string    `json:"status"`
+	Trigger   string    `json:"trigger"`
+	CommitSHA *string   `json:"commitSha"`
+	Message   *string   `json:"commitMessage"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 type Instance struct {
@@ -86,28 +106,40 @@ type UpdateRequest struct {
 const selectApp = `
 	SELECT a.id, a.owner_user_id, a.owner_org_id, a.name, a.subdomain, a.hostname, a.source_type, a.git_url, a.git_branch,
 	       a.github_repo_id, a.git_token_enc IS NOT NULL, a.auto_deploy, a.dockerfile_path, a.container_port, a.memory_mb,
-	       a.cpu_millis, a.strategy, a.canary_soak_seconds, a.failure_policy, a.healthcheck_path, a.healthcheck_timeout_s,
+	       a.cpu_millis, a.strategy, a.canary_soak_seconds, a.failure_policy, a.healthcheck_path, a.healthcheck_timeout_s, a.multi_server,
 	       a.deleting_at IS NOT NULL, a.created_at,
 	       ARRAY(SELECT node_id::text FROM app_nodes WHERE app_id = a.id ORDER BY position),
-	       (SELECT status FROM deployments WHERE app_id = a.id ORDER BY number DESC LIMIT 1),
+	       coalesce((SELECT display_name FROM users WHERE id = a.owner_user_id), (SELECT name FROM orgs WHERE id = a.owner_org_id)),
+	       (SELECT json_build_object('id', id, 'number', number, 'status', status, 'trigger', trigger, 'commitSha', commit_sha,
+	          'commitMessage', commit_message, 'createdAt', created_at) FROM deployments WHERE app_id = a.id ORDER BY number DESC LIMIT 1),
 	       (SELECT coalesce(json_agg(json_build_object('nodeId', n.id, 'nodeName', n.name, 'deploymentId', d.id, 'number', d.number) ORDER BY n.name), '[]')
 	        FROM app_instances i JOIN nodes n ON n.id = i.node_id JOIN deployments d ON d.id = i.deployment_id
 	        WHERE i.app_id = a.id AND i.state = 'live')
 	FROM apps a`
 
-func (s *Service) scan(row pgx.CollectableRow) (App, error) {
+func (s *Service) scan(row pgx.CollectableRow, admin bool) (App, error) {
 	var a App
-	var live []byte
+	var o Overrides
+	var live, last []byte
 	err := row.Scan(&a.ID, &a.OwnerUserID, &a.OwnerOrgID, &a.Name, &a.Subdomain, &a.Hostname, &a.SourceType, &a.GitURL, &a.GitBranch,
-		&a.GitHubRepoID, &a.HasGitToken, &a.AutoDeploy, &a.DockerfilePath, &a.ContainerPort, &a.MemoryMB,
-		&a.CPUMillis, &a.Strategy, &a.SoakSeconds, &a.FailurePolicy, &a.HealthPath, &a.HealthTimeout,
-		&a.Deleting, &a.CreatedAt, &a.NodeIDs, &a.LastStatus, &live)
+		&a.GitHubRepoID, &a.HasGitToken, &a.AutoDeploy, &a.DockerfilePath, &a.ContainerPort, &o.MemoryMB,
+		&o.CPUMillis, &o.Strategy, &o.SoakSeconds, &o.FailurePolicy, &a.HealthPath, &o.HealthTimeout, &a.MultiServer,
+		&a.Deleting, &a.CreatedAt, &o.NodeIDs, &a.Owner, &last, &live)
 	if err != nil {
 		return a, err
 	}
-	u := *s.PublicURL
+	if admin {
+		a.Overrides = &o
+	}
+	if last != nil {
+		if err := json.Unmarshal(last, &a.Last); err != nil {
+			return a, err
+		}
+	}
+	public := s.Config.Get().PublicURL
+	u := *public
 	u.Host = a.Hostname
-	if p := s.PublicURL.Port(); p != "" {
+	if p := public.Port(); p != "" {
 		u.Host += ":" + p
 	}
 	a.URL = u.String()
@@ -122,7 +154,7 @@ func (s *Service) List(ctx context.Context, u auth.User) ([]App, error) {
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, s.scan)
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (App, error) { return s.scan(r, u.IsAdmin) })
 }
 
 func (s *Service) Get(ctx context.Context, u auth.User, id string) (App, error) {
@@ -130,7 +162,7 @@ func (s *Service) Get(ctx context.Context, u auth.User, id string) (App, error) 
 	if err != nil {
 		return App{}, err
 	}
-	a, err := pgx.CollectExactlyOneRow(rows, s.scan)
+	a, err := pgx.CollectExactlyOneRow(rows, func(r pgx.CollectableRow) (App, error) { return s.scan(r, u.IsAdmin) })
 	return a, apperr.FromDB(err)
 }
 
@@ -151,12 +183,8 @@ func (st *Settings) normalize(sourceType string) error {
 	if !strings.HasPrefix(st.HealthPath, "/") || strings.ContainsAny(st.HealthPath, " \r\n#") {
 		return apperr.Invalid("the health check path must start with /")
 	}
-	if len(st.NodeIDs) == 0 {
-		return apperr.Invalid("choose at least one server")
-	}
-	if st.ContainerPort < 1 || st.ContainerPort > 65535 || st.MemoryMB < 16 || st.MemoryMB > 1<<20 || st.CPUMillis < 10 || st.CPUMillis > 256_000 ||
-		st.HealthTimeout < 1 || st.HealthTimeout > 1800 || st.SoakSeconds < 0 || st.SoakSeconds > 86_400 {
-		return apperr.Invalid("a port, limit or timeout is out of range")
+	if st.ContainerPort < 1 || st.ContainerPort > 65535 {
+		return apperr.Invalid("the port must be between 1 and 65535")
 	}
 	if st.GitBranch != nil && (*st.GitBranch == "" || strings.HasPrefix(*st.GitBranch, "-")) {
 		st.GitBranch = nil
@@ -224,12 +252,12 @@ func (s *Service) Create(ctx context.Context, u auth.User, req CreateRequest) (s
 		st := req.Settings
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO apps (owner_user_id, owner_org_id, name, subdomain, zone, source_type, git_url, git_branch,
-			  git_connector_id, github_installation_id, github_repo_id, auto_deploy, dockerfile_path, container_port, memory_mb,
-			  cpu_millis, strategy, canary_soak_seconds, failure_policy, healthcheck_path, healthcheck_timeout_s)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING id`,
-			userID, req.OrgID, st.Name, st.Subdomain, s.Zone, req.SourceType, st.GitURL, st.GitBranch,
-			connector, installation, st.GitHubRepoID, st.AutoDeploy, st.DockerfilePath, st.ContainerPort, st.MemoryMB,
-			st.CPUMillis, st.Strategy, st.SoakSeconds, st.FailurePolicy, st.HealthPath, st.HealthTimeout).Scan(&id); err != nil {
+			  git_connector_id, github_installation_id, github_repo_id, auto_deploy, dockerfile_path, container_port,
+			  healthcheck_path, multi_server)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+			userID, req.OrgID, st.Name, st.Subdomain, s.zone(), req.SourceType, st.GitURL, st.GitBranch,
+			connector, installation, st.GitHubRepoID, st.AutoDeploy, st.DockerfilePath, st.ContainerPort,
+			st.HealthPath, st.MultiServer).Scan(&id); err != nil {
 			return err
 		}
 		if req.GitToken != "" && req.SourceType == "git" {
@@ -237,7 +265,7 @@ func (s *Service) Create(ctx context.Context, u auth.User, req CreateRequest) (s
 				return err
 			}
 		}
-		return setNodes(ctx, tx, id, st.NodeIDs)
+		return nil
 	})
 	return id, apperr.FromDB(err)
 }
@@ -251,14 +279,30 @@ func (s *Service) setGitToken(ctx context.Context, tx pgx.Tx, id, token string) 
 	return err
 }
 
-func setNodes(ctx context.Context, tx pgx.Tx, appID string, nodeIDs []string) error {
-	if _, err := tx.Exec(ctx, `DELETE FROM app_nodes WHERE app_id = $1`, appID); err != nil {
-		return err
+// Override replaces an app's exceptions. They apply from its next deployment.
+func (s *Service) Override(ctx context.Context, id string, o Overrides) error {
+	out := func(v *int, low, high int) bool { return v != nil && (*v < low || *v > high) }
+	if out(o.MemoryMB, 16, 1<<20) || out(o.CPUMillis, 10, 256_000) || out(o.HealthTimeout, 1, 1800) || out(o.SoakSeconds, 0, 86_400) {
+		return apperr.Invalid("a limit or timeout is out of range")
 	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO app_nodes (app_id, node_id, position)
-		SELECT $1, n, i - 1 FROM unnest($2::uuid[]) WITH ORDINALITY AS t(n, i)`, appID, nodeIDs)
-	return err
+	return apperr.FromDB(pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE apps SET memory_mb=$2, cpu_millis=$3, healthcheck_timeout_s=$4, strategy=$5, canary_soak_seconds=$6, failure_policy=$7
+			WHERE id::text = $1`, id, o.MemoryMB, o.CPUMillis, o.HealthTimeout, o.Strategy, o.SoakSeconds, o.FailurePolicy)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return apperr.NotFound
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM app_nodes WHERE app_id = $1`, id); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `
+			INSERT INTO app_nodes (app_id, node_id, position)
+			SELECT $1, n, i - 1 FROM unnest($2::uuid[]) WITH ORDINALITY AS t(n, i)`, id, o.NodeIDs)
+		return err
+	}))
 }
 
 func (s *Service) Update(ctx context.Context, u auth.User, id string, req UpdateRequest) error {
@@ -290,13 +334,11 @@ func (s *Service) Update(ctx context.Context, u auth.User, id string, req Update
 		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE apps SET name=$2, subdomain=$3, git_url=$4, git_branch=$5, github_repo_id=$6, auto_deploy=$7, dockerfile_path=$8,
-			  container_port=$9, memory_mb=$10, cpu_millis=$11, strategy=$12, canary_soak_seconds=$13, failure_policy=$14,
-			  healthcheck_path=$15, healthcheck_timeout_s=$16,
-			  git_connector_id=coalesce($17, git_connector_id), github_installation_id=coalesce($18, github_installation_id)
+			  container_port=$9, healthcheck_path=$10, multi_server=$11,
+			  git_connector_id=coalesce($12, git_connector_id), github_installation_id=coalesce($13, github_installation_id)
 			WHERE id=$1`,
 			id, st.Name, st.Subdomain, st.GitURL, st.GitBranch, st.GitHubRepoID, st.AutoDeploy, st.DockerfilePath,
-			st.ContainerPort, st.MemoryMB, st.CPUMillis, st.Strategy, st.SoakSeconds, st.FailurePolicy,
-			st.HealthPath, st.HealthTimeout, connector, installation); err != nil {
+			st.ContainerPort, st.HealthPath, st.MultiServer, connector, installation); err != nil {
 			return err
 		}
 		if req.GitToken != nil && app.SourceType == "git" {
@@ -304,7 +346,7 @@ func (s *Service) Update(ctx context.Context, u auth.User, id string, req Update
 				return err
 			}
 		}
-		return setNodes(ctx, tx, id, st.NodeIDs)
+		return nil
 	}))
 }
 
@@ -318,6 +360,7 @@ func sameHost(a, b string) bool {
 // app needs a grant to the org; a user's app may also use their orgs' grants.
 func (s *Service) CheckName(ctx context.Context, tx pgx.Tx, userID, orgID *string, subdomain, appID string) error {
 	var allowed, reserved, taken bool
+	zone := s.zone()
 	err := tx.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND is_admin)
 		    OR EXISTS (
@@ -327,16 +370,20 @@ func (s *Service) CheckName(ctx context.Context, tx pgx.Tx, userID, orgID *strin
 		        AND (g.label_pattern = $4 OR (right(g.label_pattern, 1) = '*' AND starts_with($4, left(g.label_pattern, -1))))),
 		  EXISTS (SELECT 1 FROM reserved_names WHERE label = $4),
 		  EXISTS (SELECT 1 FROM apps WHERE zone = $3 AND subdomain = $4 AND id::text <> $5)`,
-		userID, orgID, s.Zone, subdomain, appID).Scan(&allowed, &reserved, &taken)
+		userID, orgID, zone, subdomain, appID).Scan(&allowed, &reserved, &taken)
+	c := s.Config.Get()
+	host := subdomain + "." + zone
+	reserved = reserved || host == c.PublicURL.Hostname() ||
+		slices.ContainsFunc(c.General.Routes, func(r settings.Route) bool { return r.Host == host })
 	switch {
 	case err != nil:
 		return err
 	case !allowed:
-		return apperr.New(http.StatusForbidden, "no permission to use %s.%s; an administrator can grant it", subdomain, s.Zone)
+		return apperr.New(http.StatusForbidden, "no permission to use %s.%s; an administrator can grant it", subdomain, zone)
 	case reserved:
-		return apperr.Conflict("%s.%s is reserved", subdomain, s.Zone)
+		return apperr.Conflict("%s.%s is reserved", subdomain, zone)
 	case taken:
-		return apperr.Conflict("%s.%s is already in use", subdomain, s.Zone)
+		return apperr.Conflict("%s.%s is already in use", subdomain, zone)
 	}
 	return nil
 }

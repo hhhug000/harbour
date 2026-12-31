@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -17,6 +18,35 @@ func requireAdmin(c *gin.Context) {
 
 func (h *adminHandler) register(r *gin.RouterGroup) {
 	a := h.Apps
+	r.GET("/settings", func(c *gin.Context) {
+		v, err := h.Settings.View(c.Request.Context())
+		respond(c, v, err)
+	})
+	r.PUT("/settings/:section", func(c *gin.Context) {
+		var raw json.RawMessage
+		if bind(c, &raw) {
+			respond(c, nil, h.Settings.Save(c.Request.Context(), currentUser(c).ID, c.Param("section"), raw))
+		}
+	})
+	r.DELETE("/settings/:section", func(c *gin.Context) {
+		respond(c, nil, h.Settings.Reset(c.Request.Context(), currentUser(c).ID, c.Param("section")))
+	})
+	r.PUT("/apps/:id/overrides", func(c *gin.Context) {
+		var o apps.Overrides
+		if bind(c, &o) {
+			respond(c, nil, a.Override(c.Request.Context(), c.Param("id"), o))
+		}
+	})
+
+	r.GET("/nodes", func(c *gin.Context) { v, err := a.Nodes(c.Request.Context()); respond(c, v, err) })
+	r.PUT("/nodes", func(c *gin.Context) {
+		var req struct {
+			Order []string `json:"order"`
+		}
+		if bind(c, &req) {
+			respond(c, nil, a.OrderNodes(c.Request.Context(), req.Order))
+		}
+	})
 	r.POST("/nodes", func(c *gin.Context) {
 		var req struct {
 			Name      string `json:"name"`
@@ -29,10 +59,12 @@ func (h *adminHandler) register(r *gin.RouterGroup) {
 	})
 	r.PATCH("/nodes/:id", func(c *gin.Context) {
 		var req struct {
-			IsBuilder bool `json:"isBuilder"`
+			Name        string `json:"name"`
+			IsBuilder   bool   `json:"isBuilder"`
+			AcceptsApps bool   `json:"acceptsApps"`
 		}
 		if bind(c, &req) {
-			respond(c, nil, a.SetBuilder(c.Request.Context(), c.Param("id"), req.IsBuilder))
+			respond(c, nil, a.UpdateNode(c.Request.Context(), c.Param("id"), req.Name, req.IsBuilder, req.AcceptsApps))
 		}
 	})
 	r.POST("/nodes/:id/token", func(c *gin.Context) {

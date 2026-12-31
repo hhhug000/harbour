@@ -28,6 +28,7 @@ export interface User {
   isAdmin: boolean
 }
 
+/** What a project's owner decides. Everything else is up to administrators. */
 export interface Settings {
   name: string
   subdomain: string
@@ -37,27 +38,34 @@ export interface Settings {
   autoDeploy: boolean
   dockerfilePath: string
   containerPort: number
-  memoryMb: number
-  cpuMillis: number
-  strategy: "sequential" | "canary"
-  soakSeconds: number
-  failurePolicy: "abort" | "rollback"
   healthPath: string
-  healthTimeout: number
-  nodeIds: string[]
+  multiServer: boolean
 }
 
 export type SourceType = "github" | "git" | "zip"
 
+export interface Overrides {
+  memoryMb: number | null
+  cpuMillis: number | null
+  healthTimeout: number | null
+  strategy: "sequential" | "canary" | null
+  soakSeconds: number | null
+  failurePolicy: "abort" | "rollback" | null
+  nodeIds: string[]
+}
+
 export interface App extends Settings {
   id: string
+  owner: string
+  ownerUserId: string | null
   hostname: string
   url: string
   sourceType: SourceType
   hasGitToken: boolean
   deleting: boolean
   live: { nodeId: string; nodeName: string; deploymentId: string; number: number }[]
-  lastStatus: string | null
+  last: Pick<Deployment, "id" | "number" | "status" | "trigger" | "commitSha" | "commitMessage" | "createdAt"> | null
+  overrides?: Overrides
 }
 
 export interface Deployment {
@@ -94,6 +102,8 @@ export interface Node {
   isBuilder: boolean
   lastSeenAt: string | null
   online: boolean
+  acceptsApps: boolean
+  apps: number
 }
 
 export interface Org {
@@ -104,4 +114,26 @@ export interface Org {
 
 export function when(iso: string | null) {
   return iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "never"
+}
+
+const units: [Intl.RelativeTimeFormatUnit, number][] = [
+  ["year", 31_536_000],
+  ["month", 2_592_000],
+  ["day", 86_400],
+  ["hour", 3600],
+  ["minute", 60],
+]
+const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" })
+
+export function ago(iso: string | null) {
+  if (!iso) return "never"
+  const seconds = (Date.now() - new Date(iso).getTime()) / 1000
+  const [unit, size] = units.find(([, s]) => seconds >= s) ?? ["second", 1]
+  return unit === "second" ? "just now" : relative.format(-Math.floor(seconds / size), unit)
+}
+
+export function duration(from: string | null, to: string | null) {
+  if (!from) return ""
+  const s = Math.max(0, Math.round(((to ? new Date(to).getTime() : Date.now()) - new Date(from).getTime()) / 1000))
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`
 }

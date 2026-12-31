@@ -12,9 +12,10 @@ import (
 	"time"
 
 	"github.com/hhhug000/harbour/internal/agentapi"
+	"github.com/hhhug000/harbour/internal/config"
 )
 
-func parseTable(r agentapi.Routes) (Table, error) {
+func parseTable(r agentapi.Routes, control *url.URL) (Table, error) {
 	t := Table{}
 	for host, ups := range r.Hosts {
 		for _, raw := range ups {
@@ -25,7 +26,28 @@ func parseTable(r agentapi.Routes) (Table, error) {
 			t[host] = append(t[host], u)
 		}
 	}
+	if r.Dashboard != "" {
+		t[r.Dashboard] = []*url.URL{control}
+	}
 	return t, nil
+}
+
+// apply switches to new routes, or changes nothing if they are invalid.
+func (r *Router) apply(routes agentapi.Routes, control *url.URL) error {
+	t, err := parseTable(routes, control)
+	if err != nil {
+		return err
+	}
+	trusted, err := config.ParsePrefixes(routes.TrustedProxies)
+	if err != nil {
+		return err
+	}
+	if len(trusted) == 0 {
+		trusted = r.initial
+	}
+	r.trusted.Store(&trusted)
+	r.Store(t)
+	return nil
 }
 
 // Follow keeps the table equal to the control plane's routes. A copy on disk
@@ -34,17 +56,17 @@ func (r *Router) Follow(ctx context.Context, control *url.URL, token, dataDir st
 	file := filepath.Join(dataDir, "routes.json")
 	var current agentapi.Routes
 	if raw, err := os.ReadFile(file); err == nil && json.Unmarshal(raw, &current) == nil {
-		if t, err := parseTable(current); err == nil {
-			r.Store(t)
-			slog.Info("loaded saved routes", "hosts", len(t))
+		if err := r.apply(current, control); err != nil {
+			current = agentapi.Routes{}
+		} else {
+			slog.Info("loaded saved routes", "hosts", len(current.Hosts))
 		}
 	}
 	failing := false
 	for ctx.Err() == nil {
 		next, err := fetchRoutes(ctx, control, token, current.Version)
-		var t Table
-		if err == nil {
-			t, err = parseTable(next)
+		if err == nil && next.Version != current.Version {
+			err = r.apply(next, control)
 		}
 		if err != nil {
 			if !failing && ctx.Err() == nil {
@@ -61,9 +83,8 @@ func (r *Router) Follow(ctx context.Context, control *url.URL, token, dataDir st
 		if next.Version == current.Version {
 			continue
 		}
-		r.Store(t)
 		current = next
-		slog.Info("routes updated", "hosts", len(t))
+		slog.Info("routes updated", "hosts", len(next.Hosts))
 		if err := save(file, next); err != nil {
 			slog.Error("cannot save routes", "error", err)
 		}

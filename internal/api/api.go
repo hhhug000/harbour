@@ -6,17 +6,18 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"path"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/hhhug000/harbour/internal/applogs"
 	"github.com/hhhug000/harbour/internal/apps"
 	"github.com/hhhug000/harbour/internal/auth"
 	"github.com/hhhug000/harbour/internal/github"
 	"github.com/hhhug000/harbour/internal/health"
 	"github.com/hhhug000/harbour/internal/rollout"
+	"github.com/hhhug000/harbour/internal/settings"
 )
 
 // Pinger is the part of pgxpool.Pool that readiness needs.
@@ -28,15 +29,15 @@ var trustedProxies = []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192
 
 // Deps are the services behind the API.
 type Deps struct {
-	DB             Pinger
-	Auth           *auth.Service
-	Apps           *apps.Service
-	Rollout        *rollout.Engine
-	GitHub         *github.Service
-	PublicURL      *url.URL
-	RouterToken    string
-	MaxUploadBytes int64
-	Dist           fs.FS
+	DB          Pinger
+	Settings    *settings.Store
+	Auth        *auth.Service
+	Apps        *apps.Service
+	Rollout     *rollout.Engine
+	GitHub      *github.Service
+	Logs        *applogs.Hub
+	RouterToken string
+	Dist        fs.FS
 }
 
 func New(d Deps) (http.Handler, error) {
@@ -63,10 +64,10 @@ func New(d Deps) (http.Handler, error) {
 		}
 		c.JSON(http.StatusOK, gin.H{"database": "ok"})
 	})
-	h := &authHandler{svc: d.Auth, origin: d.PublicURL.String(), secure: d.PublicURL.Scheme == "https"}
+	h := &authHandler{svc: d.Auth, settings: d.Settings}
 	api := r.Group("/api", noStore, h.sameOrigin)
 	user := h.register(r, api)
-	(&appHandler{d}).register(user)
+	(&appHandler{d, h}).register(user)
 	(&adminHandler{d}).register(user.Group("", requireAdmin))
 	(&githubHandler{d, h}).register(r, user)
 	(&machineHandler{d}).register(r)

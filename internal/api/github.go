@@ -27,7 +27,7 @@ func (h *githubHandler) register(r *gin.Engine, user *gin.RouterGroup) {
 		respond(c, v, err)
 	})
 	user.POST("/github/link", func(c *gin.Context) {
-		location, cookie, err := h.GitHub.BeginLink(currentUser(c).ID)
+		location, cookie, err := h.GitHub.BeginLink(currentUser(c).ID, h.auth.base(c))
 		if err == nil {
 			h.auth.setCookie(c, githubCookie, cookie, 10*time.Minute)
 		}

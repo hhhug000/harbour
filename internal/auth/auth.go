@@ -8,20 +8,22 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
+	"reflect"
+	"sync"
 	"time"
 
 	"github.com/hhhug000/harbour/internal/config"
 	"github.com/hhhug000/harbour/internal/crypto"
+	"github.com/hhhug000/harbour/internal/settings"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/oauth2"
 )
 
 const (
-	SessionLifetime = 30 * 24 * time.Hour
-	sessionIdle     = 7 * 24 * time.Hour
-	FlowLifetime    = 10 * time.Minute
-	flowContext     = "login-flow"
+	FlowLifetime = 10 * time.Minute
+	flowContext  = "login-flow"
 )
 
 var (
@@ -38,11 +40,13 @@ var (
 type Service struct {
 	pool           *pgxpool.Pool
 	sealer         *crypto.Sealer
-	providers      map[string]*provider
-	list           []ProviderInfo
-	openSignup     bool
+	settings       *settings.Store
+	client         *http.Client
 	bootstrapAdmin string
 	firstIsAdmin   bool
+
+	mu        sync.Mutex
+	providers map[string]*provider // reused until their settings change
 }
 
 type ProviderInfo struct {
@@ -50,25 +54,53 @@ type ProviderInfo struct {
 	Name string `json:"name"`
 }
 
-func New(pool *pgxpool.Pool, sealer *crypto.Sealer, cfg config.Control) *Service {
-	s := &Service{
-		pool: pool, sealer: sealer, providers: map[string]*provider{}, list: []ProviderInfo{},
-		openSignup: cfg.OpenSignup, bootstrapAdmin: cfg.BootstrapAdmin, firstIsAdmin: cfg.FirstUserIsAdmin,
+func New(pool *pgxpool.Pool, sealer *crypto.Sealer, store *settings.Store, cfg config.Control) *Service {
+	return &Service{
+		pool: pool, sealer: sealer, settings: store, client: newHTTPClient(cfg.LocalGateway), providers: map[string]*provider{},
+		bootstrapAdmin: cfg.BootstrapAdmin, firstIsAdmin: cfg.FirstUserIsAdmin,
 	}
-	client := newHTTPClient(cfg.LocalGateway)
-	for _, p := range cfg.Providers {
-		s.providers[p.Key] = &provider{cfg: p, client: client, redirectURL: cfg.PublicURL.String() + "/auth/callback/" + p.Key}
-		s.list = append(s.list, ProviderInfo{p.Key, p.Name})
-	}
-	return s
 }
 
-func (s *Service) Providers() []ProviderInfo { return s.list }
+func (s *Service) Providers() []ProviderInfo {
+	list := []ProviderInfo{}
+	for _, p := range s.settings.Get().Login.Providers {
+		list = append(list, ProviderInfo{p.Key, p.Name})
+	}
+	return list
+}
+
+// provider returns the provider as it is set up now, or nil.
+func (s *Service) provider(key string) *provider {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, cfg := range s.settings.Get().Login.Providers {
+		if cfg.Key != key {
+			continue
+		}
+		if p := s.providers[key]; p != nil && reflect.DeepEqual(p.cfg, cfg) {
+			return p
+		}
+		p := &provider{cfg: cfg, client: s.client}
+		s.providers[key] = p
+		return p
+	}
+	return nil
+}
+
+// CheckProvider confirms that a provider answers.
+func (s *Service) CheckProvider(_ context.Context, cfg config.Provider) error {
+	if cfg.Issuer == "" {
+		return nil // plain OAuth 2.0 has nothing to discover
+	}
+	_, err := (&provider{cfg: cfg, client: s.client}).discover()
+	return err
+}
 
 // flow travels in an encrypted cookie between the redirect and the callback.
 type flow struct {
 	Provider string
 	State    string
+	Base     string // the dashboard address the browser uses
 	Nonce    string
 	Verifier string
 	LinkUser string // set when adding a login method to this account
@@ -82,13 +114,13 @@ func randomToken() string {
 }
 
 // Begin returns the provider URL to visit and the flow cookie's value.
-func (s *Service) Begin(providerKey, linkUser string) (location, cookie string, err error) {
-	p, ok := s.providers[providerKey]
-	if !ok {
+func (s *Service) Begin(providerKey, linkUser, base string) (location, cookie string, err error) {
+	p := s.provider(providerKey)
+	if p == nil {
 		return "", "", ErrUnknownProvider
 	}
 	f := flow{
-		Provider: providerKey, State: randomToken(), Nonce: randomToken(), Verifier: oauth2.GenerateVerifier(),
+		Provider: providerKey, Base: base, State: randomToken(), Nonce: randomToken(), Verifier: oauth2.GenerateVerifier(),
 		LinkUser: linkUser, Expires: time.Now().Add(FlowLifetime),
 	}
 	if location, err = p.authURL(f); err != nil {
@@ -116,8 +148,8 @@ func (s *Service) Finish(ctx context.Context, providerKey, cookie string, query 
 	if e := query.Get("error"); e != "" {
 		return "", false, errors.New("provider refused: " + e)
 	}
-	p, ok := s.providers[providerKey]
-	if !ok {
+	p := s.provider(providerKey)
+	if p == nil {
 		return "", false, ErrUnknownProvider
 	}
 	id, err := p.identify(ctx, query.Get("code"), f)
