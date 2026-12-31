@@ -1,0 +1,32 @@
+services:
+  harbour-router:
+    image: ghcr.io/hhhug000/harbour-router:${HARBOUR_VERSION:?}
+    restart: unless-stopped
+    environment:
+      HARBOUR_CONTROL_URL: http://harbour-control:8080
+      HARBOUR_ROUTER_TOKEN: ${HARBOUR_ROUTER_TOKEN:?}
+      HARBOUR_TRUSTED_PROXIES: ${NPM_CIDR:?}      # who may set X-Forwarded-*
+      HARBOUR_STATIC_ROUTES: >-
+        ${HARBOUR_DASHBOARD_HOST:?}=http://harbour-control:8080,${REGISTRY_HOST:?}=http://harbour-registry:5000
+    ports:
+      - "${ROUTER_BIND_ADDR:?}:${ROUTER_PORT:-8088}:8080"
+    volumes:
+      - harbour-router:/data                       # last known route table
+    networks: [edge]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "/harbour-router", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  harbour-router:
+    name: harbour-router
+
+networks:
+  edge:
+    name: harbour-edge
+    external: true

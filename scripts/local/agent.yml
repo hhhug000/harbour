@@ -1,0 +1,9 @@
+# Added by scripts/local.sh: agents talk to the control plane directly.
+services:
+  harbour-agent:
+    networks: [edge]
+
+networks:
+  edge:
+    name: harbour-edge
+    external: true

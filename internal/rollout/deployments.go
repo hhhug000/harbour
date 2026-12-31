@@ -1,0 +1,261 @@
+// Package rollout queues deployments and drives them across servers.
+//
+// The plan of a deployment is stored as deployment_steps. One worker at a time
+// owns a deployment through its job's lease, so a restarted control plane
+// carries on from the first unfinished step.
+package rollout
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"path/filepath"
+	"time"
+
+	"github.com/hhhug000/harbour/internal/apperr"
+	"github.com/hhhug000/harbour/internal/apps"
+	"github.com/hhhug000/harbour/internal/config"
+	"github.com/hhhug000/harbour/internal/source"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Engine struct {
+	Pool     *pgxpool.Pool
+	Apps     *apps.Service
+	Registry config.Registry
+	Build    config.Build
+	Git      *source.Git
+	DataDir  string
+	// GitHubSource returns a clone URL and a short-lived token for an app.
+	GitHubSource func(ctx context.Context, appID string) (cloneURL, token string, err error)
+	Drain        time.Duration // how long old containers keep running after a switch
+	ClaimTimeout time.Duration // how long a step waits for its server
+}
+
+// settings is the part of an app's configuration a deployment is pinned to.
+type settings struct {
+	NodeIDs       []string `json:"nodeIds"`
+	Strategy      string   `json:"strategy"`
+	SoakSeconds   int      `json:"soakSeconds"`
+	FailurePolicy string   `json:"failurePolicy"`
+	HealthPath    string   `json:"healthPath"`
+	HealthTimeout int      `json:"healthTimeout"`
+	ContainerPort int      `json:"containerPort"`
+	MemoryMB      int64    `json:"memoryMb"`
+	CPUMillis     int64    `json:"cpuMillis"`
+	Dockerfile    string   `json:"dockerfile"`
+}
+
+type Request struct {
+	AppID     string
+	Kind      string // deploy, redeploy or teardown
+	Trigger   string // manual, webhook or upload
+	UserID    *string
+	CommitSHA string
+	Message   string
+	FromID    string // redeploy: the deployment whose image to run again
+	Upload    bool   // the source is the ZIP stored for the returned ID
+}
+
+// Enqueue checks permission and adds a deployment to the queue.
+func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, error) {
+	var (
+		s                     settings
+		ownerUser, ownerOrg   *string
+		subdomain, sourceType string
+		deleting              bool
+		imageRef, digest, sha *string
+		message               *string
+	)
+	err := tx.QueryRow(ctx, `
+		SELECT owner_user_id, owner_org_id, subdomain, source_type, deleting_at IS NOT NULL, strategy, canary_soak_seconds, failure_policy,
+		       healthcheck_path, healthcheck_timeout_s, container_port, memory_mb, cpu_millis, dockerfile_path
+		FROM apps WHERE id = $1 FOR UPDATE`, r.AppID).
+		Scan(&ownerUser, &ownerOrg, &subdomain, &sourceType, &deleting, &s.Strategy, &s.SoakSeconds, &s.FailurePolicy,
+			&s.HealthPath, &s.HealthTimeout, &s.ContainerPort, &s.MemoryMB, &s.CPUMillis, &s.Dockerfile)
+	if err != nil {
+		return "", apperr.FromDB(err)
+	}
+	rows, err := tx.Query(ctx, `SELECT node_id::text FROM app_nodes WHERE app_id = $1 ORDER BY position`, r.AppID)
+	if err != nil {
+		return "", err
+	}
+	if s.NodeIDs, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+		return "", err
+	}
+	if r.Kind != "teardown" {
+		if deleting {
+			return "", apperr.Conflict("this app is being deleted")
+		}
+		if len(s.NodeIDs) == 0 {
+			return "", apperr.Conflict("choose at least one server first")
+		}
+		// Grants may have been withdrawn since the app was created.
+		if err := e.Apps.CheckName(ctx, tx, ownerUser, ownerOrg, subdomain, r.AppID); err != nil {
+			return "", err
+		}
+	}
+	if r.CommitSHA != "" {
+		sha, message = &r.CommitSHA, &r.Message
+	}
+	switch r.Kind {
+	case "deploy":
+		if e.Registry.Prefix == "" {
+			return "", apperr.Conflict("no image registry is configured (HARBOUR_REGISTRY)")
+		}
+		if sourceType == "zip" && !r.Upload {
+			return "", apperr.Conflict("upload a ZIP file to deploy this app")
+		}
+	case "redeploy":
+		err := tx.QueryRow(ctx, `SELECT image_ref, image_digest, commit_sha, commit_message FROM deployments WHERE id::text = $1 AND app_id = $2`,
+			r.FromID, r.AppID).Scan(&imageRef, &digest, &sha, &message)
+		if err != nil {
+			return "", apperr.FromDB(err)
+		}
+		if digest == nil {
+			return "", apperr.Conflict("that deployment did not produce an image")
+		}
+	}
+	frozen, err := json.Marshal(s)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO deployments (app_id, number, kind, trigger, triggered_by, commit_sha, commit_message, image_ref, image_digest, config)
+		SELECT $1, coalesce(max(number), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9 FROM deployments WHERE app_id = $1
+		RETURNING id`, r.AppID, r.Kind, r.Trigger, r.UserID, sha, message, imageRef, digest, frozen).Scan(&id)
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO jobs (app_id, deployment_id) VALUES ($1, $2)`, r.AppID, id)
+	return id, err
+}
+
+// Submit is Enqueue in its own transaction.
+func (e *Engine) Submit(ctx context.Context, r Request) (id string, err error) {
+	err = pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) error {
+		id, err = e.Enqueue(ctx, tx, r)
+		return err
+	})
+	return id, err
+}
+
+// Delete queues the removal of an app's containers, then of the app itself.
+func (e *Engine) Delete(ctx context.Context, appID string, userID *string) (id string, err error) {
+	err = pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) error {
+		id, err = e.Enqueue(ctx, tx, Request{AppID: appID, Kind: "teardown", Trigger: "manual", UserID: userID})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE apps SET deleting_at = coalesce(deleting_at, now()) WHERE id = $1`, appID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE deployments SET cancel_requested = true WHERE app_id = $1 AND id <> $2 AND finished_at IS NULL`, appID, id)
+		return err
+	})
+	return id, err
+}
+
+func (e *Engine) Cancel(ctx context.Context, id string) error {
+	tag, err := e.Pool.Exec(ctx, `
+		UPDATE deployments SET cancel_requested = true WHERE id = $1 AND finished_at IS NULL AND kind <> 'teardown'`, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return apperr.Conflict("this deployment can no longer be cancelled")
+	}
+	return err
+}
+
+type Deployment struct {
+	ID          string     `json:"id"`
+	AppID       string     `json:"appId"`
+	Number      int        `json:"number"`
+	Kind        string     `json:"kind"`
+	Trigger     string     `json:"trigger"`
+	TriggeredBy *string    `json:"triggeredBy"`
+	CommitSHA   *string    `json:"commitSha"`
+	Message     *string    `json:"commitMessage"`
+	Digest      *string    `json:"imageDigest"`
+	Status      string     `json:"status"`
+	Error       *string    `json:"error"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	StartedAt   *time.Time `json:"startedAt"`
+	FinishedAt  *time.Time `json:"finishedAt"`
+}
+
+type Step struct {
+	ID         string     `json:"id"`
+	Kind       string     `json:"kind"`
+	Node       *string    `json:"node"`
+	State      string     `json:"state"`
+	Error      *string    `json:"error"`
+	StartedAt  *time.Time `json:"startedAt"`
+	FinishedAt *time.Time `json:"finishedAt"`
+}
+
+const selectDeployment = `
+	SELECT d.id, d.app_id, d.number, d.kind, d.trigger, u.display_name, d.commit_sha, d.commit_message, d.image_digest,
+	       d.status, d.error, d.created_at, d.started_at, d.finished_at
+	FROM deployments d LEFT JOIN users u ON u.id = d.triggered_by `
+
+func (e *Engine) List(ctx context.Context, appID string) ([]Deployment, error) {
+	rows, err := e.Pool.Query(ctx, selectDeployment+`WHERE d.app_id = $1 ORDER BY d.number DESC LIMIT 50`, appID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Deployment])
+}
+
+func (e *Engine) Get(ctx context.Context, id string) (Deployment, error) {
+	rows, err := e.Pool.Query(ctx, selectDeployment+`WHERE d.id::text = $1`, id)
+	if err != nil {
+		return Deployment{}, err
+	}
+	d, err := pgx.CollectExactlyOneRow(rows, pgx.RowToStructByPos[Deployment])
+	return d, apperr.FromDB(err)
+}
+
+func (e *Engine) Steps(ctx context.Context, id string) ([]Step, error) {
+	rows, err := e.Pool.Query(ctx, `
+		SELECT s.id, s.kind, n.name, s.state, s.error, s.started_at, s.finished_at
+		FROM deployment_steps s LEFT JOIN nodes n ON n.id = s.node_id WHERE s.deployment_id = $1 ORDER BY s.position`, id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Step])
+}
+
+type LogLine struct {
+	ID     int64     `json:"id"`
+	Stream string    `json:"stream"`
+	Line   string    `json:"line"`
+	At     time.Time `json:"at"`
+}
+
+func (e *Engine) Logs(ctx context.Context, id string, after int64) ([]LogLine, error) {
+	rows, err := e.Pool.Query(ctx, `
+		SELECT id, stream, line, created_at FROM deployment_logs WHERE deployment_id = $1 AND id > $2 ORDER BY id LIMIT 1000`, id, after)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[LogLine])
+}
+
+func (e *Engine) log(ctx context.Context, deploymentID, stepID, stream, line string) error {
+	_, err := e.Pool.Exec(ctx, `INSERT INTO deployment_logs (deployment_id, step_id, stream, line) VALUES ($1, nullif($2, '')::uuid, $3, $4)`,
+		deploymentID, stepID, stream, line)
+	return err
+}
+
+// UploadPath is where the ZIP of a deployment is kept until it is built.
+func (e *Engine) UploadPath(id string) string { return filepath.Join(e.DataDir, "sources", id+".zip") }
+func (e *Engine) contextPath(id string) string {
+	return filepath.Join(e.DataDir, "sources", id+".tar.gz")
+}
+
+var errGone = apperr.New(http.StatusGone, "this step is no longer wanted")
+
+// IsGone reports whether an agent should drop its step.
+func IsGone(err error) bool { return errors.Is(err, errGone) }

@@ -1,0 +1,59 @@
+services:
+  harbour-control:
+    image: ghcr.io/hhhug000/harbour-control:${HARBOUR_VERSION:?}
+    restart: unless-stopped
+    init: true
+    depends_on:
+      harbour-db:
+        condition: service_healthy
+    env_file:
+      - stack.env          # Portainer writes every stack variable here: login providers, registry, GitHub
+    environment:
+      PGHOST: harbour-db
+      PGDATABASE: harbour
+      PGUSER: harbour
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+      HARBOUR_PUBLIC_URL: ${HARBOUR_PUBLIC_URL:-https://${HARBOUR_DASHBOARD_HOST:?}}
+      HARBOUR_APPS_DOMAIN: ${HARBOUR_APPS_DOMAIN:?}
+      HARBOUR_MASTER_KEY: ${HARBOUR_MASTER_KEY:?}
+      HARBOUR_ROUTER_TOKEN: ${HARBOUR_ROUTER_TOKEN:?}
+    volumes:
+      - harbour-data:/data
+    networks: [backend, edge]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/harbour", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  harbour-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: harbour
+      POSTGRES_USER: harbour
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - harbour-db:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harbour -d harbour"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  harbour-db:
+    name: harbour-db
+  harbour-data:
+    name: harbour-data
+
+networks:
+  backend:
+    internal: true
+  edge:
+    name: harbour-edge

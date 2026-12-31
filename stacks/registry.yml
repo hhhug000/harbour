@@ -1,0 +1,37 @@
+services:
+  registry-auth:
+    image: httpd:2-alpine
+    restart: "no"
+    environment:
+      REGISTRY_USERNAME: ${REGISTRY_USERNAME:?}
+      REGISTRY_PASSWORD: ${REGISTRY_PASSWORD:?}
+    command: ["sh", "-c", "htpasswd -Bbc /auth/htpasswd \"$$REGISTRY_USERNAME\" \"$$REGISTRY_PASSWORD\""]
+    volumes:
+      - registry-auth:/auth
+
+  harbour-registry:
+    image: registry:2
+    restart: unless-stopped
+    depends_on:
+      registry-auth:
+        condition: service_completed_successfully
+    environment:
+      REGISTRY_AUTH: htpasswd
+      REGISTRY_AUTH_HTPASSWD_REALM: harbour
+      REGISTRY_AUTH_HTPASSWD_PATH: /auth/htpasswd
+      REGISTRY_HTTP_SECRET: ${REGISTRY_HTTP_SECRET:?}
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    volumes:
+      - harbour-registry:/var/lib/registry
+      - registry-auth:/auth:ro
+    networks: [edge]
+
+volumes:
+  harbour-registry:
+    name: harbour-registry
+  registry-auth:
+
+networks:
+  edge:
+    name: harbour-edge
+    external: true

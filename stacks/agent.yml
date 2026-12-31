@@ -1,0 +1,21 @@
+services:
+  harbour-agent:
+    image: ghcr.io/hhhug000/harbour-agent:${HARBOUR_VERSION:?}
+    restart: unless-stopped
+    environment:
+      HARBOUR_CONTROL_URL: ${HARBOUR_CONTROL_URL:-https://${HARBOUR_DASHBOARD_HOST:?}}
+      HARBOUR_NODE_TOKEN: ${HARBOUR_NODE_TOKEN:?}      # shown once when you add the node
+      HARBOUR_ADVERTISE_ADDR: ${NODE_PRIVATE_IP:?}     # app ports bind to this IP only
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - label=disable                                  # socket access on SELinux hosts
+    healthcheck:
+      test: ["CMD", "/harbour-agent", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3

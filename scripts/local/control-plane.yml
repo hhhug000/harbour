@@ -1,0 +1,7 @@
+# Added by scripts/local.sh: lets Harbour reach a login provider that runs on
+# this machine.
+services:
+  harbour-control:
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      HARBOUR_LOCAL_GATEWAY: host.docker.internal

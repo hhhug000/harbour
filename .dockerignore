@@ -1,0 +1,12 @@
+.git
+.github
+docker
+stacks
+**/node_modules
+web/dist
+**/*.env
+.env*
+*.md
+scripts
+Makefile
+test
