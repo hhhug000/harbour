@@ -57,6 +57,11 @@ unknown address answers with `index.html`, so routing in the browser works.
 | Parcel | `parcel` | `dist` | Yes | No |
 | Other sites with a `build` script | none | `dist`, `build`, `out`, `public`, `_site` or the top folder | No | No |
 
+Astro is built with `--site` set to the project's address, which replaces `site`
+in its config, unless the build script already has `--site`. Other frameworks
+can read the address from the `HARBOUR_URL` variable. Set that variable in the
+project to use another address.
+
 Astro with `@astrojs/node` runs as a server. So does any project here with a
 start script that runs a server of its own.
 

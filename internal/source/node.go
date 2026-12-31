@@ -189,6 +189,13 @@ func (t tree) node(start string) (*plan, error) {
 			fw.start = "npx --yes srvx --prod -s ../client dist/server/server.js"
 		}
 	case "astro":
+		// Feeds and sitemaps need the address. A flag in the script itself works
+		// with every package manager and with more commands after it.
+		if s := p.Scripts["build"]; s == "" {
+			build += ` --site "$HARBOUR_URL"`
+		} else if !strings.Contains(s, "--site") {
+			build = `sed -i 's/astro build/astro build --site $HARBOUR_URL/' package.json && ` + build
+		}
 		if p.has("@astrojs/node") {
 			fw.start, fw.out = "node ./dist/server/entry.mjs", ""
 		}

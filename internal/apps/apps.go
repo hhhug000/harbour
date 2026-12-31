@@ -144,14 +144,19 @@ func (s *Service) scan(row pgx.CollectableRow, admin bool) (App, error) {
 			return a, err
 		}
 	}
+	a.URL = s.address(a.Hostname)
+	return a, json.Unmarshal(live, &a.Live)
+}
+
+// address returns where visitors find an app.
+func (s *Service) address(hostname string) string {
 	public := s.Config.Get().PublicURL
 	u := *public
-	u.Host = a.Hostname
+	u.Host = hostname
 	if p := public.Port(); p != "" {
 		u.Host += ":" + p
 	}
-	a.URL = u.String()
-	return a, json.Unmarshal(live, &a.Live)
+	return u.String()
 }
 
 // visible limits rows to apps the user owns, directly or through an org.
@@ -516,6 +521,23 @@ func (s *Service) OpenEnv(sealed []byte, appID string) (map[string]string, error
 		return nil, err
 	}
 	return env, json.Unmarshal(plain, &env)
+}
+
+// Variables returns what an app is built and run with: the variables in a
+// sealed copy, and its own address unless they already set one.
+func (s *Service) Variables(ctx context.Context, sealed []byte, appID string) (map[string]string, error) {
+	env, err := s.OpenEnv(sealed, appID)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := env["HARBOUR_URL"]; !ok {
+		var hostname string
+		if err := s.Pool.QueryRow(ctx, `SELECT hostname FROM apps WHERE id = $1`, appID).Scan(&hostname); err != nil {
+			return nil, err
+		}
+		env["HARBOUR_URL"] = s.address(hostname)
+	}
+	return env, nil
 }
 
 // EnvNames never returns values: they are write-only in the dashboard.

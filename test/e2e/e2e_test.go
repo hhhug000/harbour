@@ -250,7 +250,7 @@ func TestDetection(t *testing.T) {
 	id := w.upload(app, site(map[string]string{
 		"README.md":        "",
 		"web/package.json": `{"scripts":{"build":"node build.js","start":"node server.js"}}`,
-		"web/build.js":     `require("fs").writeFileSync("word", "built with " + process.env.WORD)`,
+		"web/build.js":     `require("fs").writeFileSync("word", "built with " + process.env.WORD + " for " + new URL(process.env.HARBOUR_URL).hostname)`,
 		"web/server.js": `const word = require("fs").readFileSync("word", "utf8")
 require("http").createServer((q, r) => { r.statusCode = 404; r.end(word) }).listen(4321)`,
 	}))
@@ -258,7 +258,8 @@ require("http").createServer((q, r) => { r.statusCode = 404; r.end(word) }).list
 	if d := w.status(id); d.Framework == nil || *d.Framework != "Node.js" {
 		t.Fatalf("framework: %+v", d)
 	}
-	w.serves(app, "built with it's $HOME", "built with it's $HOME", "built with it's $HOME")
+	built := "built with it's $HOME for auto.apps.test"
+	w.serves(app, built, built, built)
 
 	// nginx exposes port 80 itself, but this one listens on 8080.
 	id = w.upload(app, site(map[string]string{"Dockerfile": "FROM nginx:alpine\nRUN sed -i 's/ 80;/ 8080;/' /etc/nginx/conf.d/default.conf && echo own > /usr/share/nginx/html/index.html\nEXPOSE 8080"}))

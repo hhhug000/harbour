@@ -77,7 +77,7 @@ func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind, deploymen
 		if _, err := e.Pool.Exec(ctx, `UPDATE deployments SET image_ref = $2 WHERE id = $1`, deploymentID, repository); err != nil {
 			return err
 		}
-		env, err := e.Apps.OpenEnv(sealed, t.AppID)
+		env, err := e.Apps.Variables(ctx, sealed, t.AppID)
 		if err != nil {
 			return err
 		}
@@ -89,7 +89,7 @@ func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind, deploymen
 		if ref == nil || digest == nil {
 			return errors.New("deployment has no image")
 		}
-		env, err := e.Apps.OpenEnv(sealed, t.AppID)
+		env, err := e.Apps.Variables(ctx, sealed, t.AppID)
 		if err != nil {
 			return err
 		}
