@@ -28,5 +28,6 @@ export HARBOUR_TEST_REGISTRY
 go vet -tags e2e ./test/e2e
 go test -race -count=1 ./... &
 unit=$!
-go test -race -count=1 -tags e2e -timeout 10m "${@}" ./test/e2e
+# Each of these runs a small Harbour; more at once and builds run out of time.
+go test -race -count=1 -tags e2e -parallel 4 -timeout 15m "${@}" ./test/e2e
 wait "$unit"

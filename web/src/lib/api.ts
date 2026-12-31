@@ -123,6 +123,12 @@ export interface Node {
   apps: number
 }
 
+export interface GitHub {
+  configured: boolean
+  login: string | null
+  installUrl?: string
+}
+
 export interface Org {
   id: string
   name: string

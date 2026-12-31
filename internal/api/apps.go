@@ -38,6 +38,14 @@ func (h *appHandler) register(r *gin.RouterGroup) {
 		v, err := h.Apps.List(c.Request.Context(), currentUser(c))
 		respond(c, v, err)
 	})
+	r.GET("/names/:name", func(c *gin.Context) {
+		var org *string
+		if v := c.Query("org"); v != "" {
+			org = &v
+		}
+		v, err := h.Apps.TryName(c.Request.Context(), currentUser(c), org, c.Param("name"))
+		respond(c, v, err)
+	})
 	r.POST("/apps", h.create)
 	r.GET("/apps/:id", func(c *gin.Context) {
 		if a, ok := h.app(c); ok {

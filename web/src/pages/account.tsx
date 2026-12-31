@@ -1,10 +1,12 @@
 import { useQuery } from "@tanstack/react-query"
+import { Navigate, useLocation } from "react-router"
 
 import { ErrorText, list, PageTitle, useAction } from "@/components/common"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardBody, CardHeader } from "@/components/ui/card"
-import { api, when } from "@/lib/api"
+import { api, type GitHub, when } from "@/lib/api"
+import { savedDraft } from "@/lib/draft"
 import type { Provider } from "@/pages/sign-in"
 
 interface Identity {
@@ -20,15 +22,16 @@ interface Session {
   lastSeenAt: string
   current: boolean
 }
-interface GitHub {
-  configured: boolean
-  login: string | null
-  installUrl?: string
-}
-
 const visit = ({ url }: { url: string }) => window.location.assign(url)
 
 export function Account() {
+  const { search } = useLocation()
+  // GitHub always returns here; whoever was setting up a project goes on there.
+  if (savedDraft()) return <Navigate to={`/new${search || "?step=code"}`} replace />
+  return <AccountPage />
+}
+
+function AccountPage() {
   const providers = useQuery({ queryKey: ["providers"], queryFn: () => api<Provider[]>("GET", "/auth/providers") })
   const identities = useQuery({ queryKey: ["identities"], queryFn: () => api<Identity[]>("GET", "/identities") })
   const sessions = useQuery({ queryKey: ["sessions"], queryFn: () => api<Session[]>("GET", "/sessions") })

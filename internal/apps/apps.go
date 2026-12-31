@@ -4,6 +4,8 @@ package apps
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
@@ -170,13 +172,15 @@ func (s *Service) Get(ctx context.Context, u auth.User, id string) (App, error) 
 
 var label = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
+var errSubdomain = apperr.Invalid("the subdomain may use a-z, 0-9 and hyphens, up to 63 characters")
+
 func (st *Settings) normalize(sourceType string) error {
 	st.Name, st.Subdomain = strings.TrimSpace(st.Name), strings.ToLower(strings.TrimSpace(st.Subdomain))
 	if st.Name == "" || len(st.Name) > 100 {
 		return apperr.Invalid("enter a name of up to 100 characters")
 	}
 	if !label.MatchString(st.Subdomain) {
-		return apperr.Invalid("the subdomain may use a-z, 0-9 and hyphens, up to 63 characters")
+		return errSubdomain
 	}
 	var err error
 	if st.DockerfilePath, err = source.CleanDockerfile(st.DockerfilePath); err != nil {
@@ -238,15 +242,8 @@ func (s *Service) Create(ctx context.Context, u auth.User, req CreateRequest) (s
 	}
 	var id string
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
-		if req.OrgID != nil {
-			var member bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM org_members WHERE org_id::text = $1 AND user_id = $2)`,
-				*req.OrgID, u.ID).Scan(&member); err != nil {
-				return err
-			}
-			if !member {
-				return apperr.New(http.StatusForbidden, "you are not a member of that organisation")
-			}
+		if err := checkMember(ctx, tx, u, req.OrgID); err != nil {
+			return err
 		}
 		if err := s.CheckName(ctx, tx, userID, req.OrgID, req.Subdomain, ""); err != nil {
 			return err
@@ -359,6 +356,97 @@ func sameHost(a, b string) bool {
 	x, err1 := url.Parse(a)
 	y, err2 := url.Parse(b)
 	return err1 == nil && err2 == nil && x.Scheme == y.Scheme && x.Host == y.Host
+}
+
+func checkMember(ctx context.Context, tx pgx.Tx, u auth.User, orgID *string) error {
+	if orgID == nil {
+		return nil
+	}
+	var member bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM org_members WHERE org_id::text = $1 AND user_id = $2)`,
+		*orgID, u.ID).Scan(&member); err != nil {
+		return err
+	}
+	if !member {
+		return apperr.New(http.StatusForbidden, "you are not a member of that organisation")
+	}
+	return nil
+}
+
+// NameCheck tells whether a new app may use a subdomain. If not, Suggestion
+// is a similar one that it may use, or empty.
+type NameCheck struct {
+	Problem    string `json:"problem"`
+	Suggestion string `json:"suggestion"`
+}
+
+func (s *Service) TryName(ctx context.Context, u auth.User, orgID *string, want string) (v NameCheck, err error) {
+	if !label.MatchString(want) {
+		return NameCheck{Problem: errSubdomain.Error()}, nil
+	}
+	userID := &u.ID
+	if orgID != nil {
+		userID = nil
+	}
+	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if err := checkMember(ctx, tx, u, orgID); err != nil {
+			return err
+		}
+		// usable separates a refusal, which is an answer, from a failure.
+		usable := func(name string) (problem string, err error) {
+			err = s.CheckName(ctx, tx, userID, orgID, name, "")
+			var refused *apperr.Error
+			if errors.As(err, &refused) {
+				return refused.Error(), nil
+			}
+			return "", err
+		}
+		if v.Problem, err = usable(want); err != nil || v.Problem == "" {
+			return err
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT label_pattern FROM domain_acls WHERE zone = $3
+			  AND (user_id = $1 OR org_id = $2 OR org_id IN (SELECT org_id FROM org_members WHERE user_id = $1))
+			ORDER BY label_pattern LIMIT 5`, userID, orgID, s.zone())
+		if err != nil {
+			return err
+		}
+		patterns, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		for _, name := range alternatives(want, patterns) {
+			if problem, err := usable(name); err != nil {
+				return err
+			} else if problem == "" {
+				v.Suggestion = name
+				return nil
+			}
+		}
+		return nil
+	})
+	return v, err
+}
+
+// alternatives lists names like want, first those that fit the grants.
+func alternatives(want string, patterns []string) (names []string) {
+	bases := []string{want}
+	var exact []string
+	for _, p := range patterns {
+		if prefix, open := strings.CutSuffix(p, "*"); !open {
+			exact = append(exact, p)
+		} else if !strings.HasPrefix(want, prefix) {
+			bases = append(bases, prefix+want)
+		}
+	}
+	for _, base := range bases {
+		base = strings.TrimRight(base[:min(len(base), 61)], "-")
+		names = append(names, base)
+		for n := 2; n <= 9; n++ {
+			names = append(names, fmt.Sprintf("%s-%d", base, n))
+		}
+	}
+	return append(names, exact...)
 }
 
 // CheckName enforces grants, then reserved names, then uniqueness. An org's
