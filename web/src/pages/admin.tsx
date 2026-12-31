@@ -88,7 +88,7 @@ export function Servers() {
   const ids = nodes.data?.map((n) => n.id) ?? []
   return (
     <>
-      <PageTitle description="Projects are placed on the servers that take them and are online. Rollouts visit the servers in this order.">Servers</PageTitle>
+      <PageTitle description="A project starts on the emptiest server that is online and takes projects. Between equals, the order here decides.">Servers</PageTitle>
       {token && (
         <Card className="border-foreground/40">
           <CardHeader
@@ -163,7 +163,7 @@ export function ProjectOverrides() {
   const apps = useQuery({ queryKey: ["apps"], queryFn: () => api<App[]>("GET", "/apps") })
   const [open, setOpen] = useState<string | null>(null)
   const summary = (o: Overrides) => {
-    const n = [o.memoryMb, o.cpuMillis, o.healthTimeout, o.strategy, o.soakSeconds, o.failurePolicy].filter((x) => x !== null).length + (o.nodeIds.length ? 1 : 0)
+    const n = [o.memoryMb, o.cpuMillis, o.healthTimeout, o.strategy, o.soakSeconds, o.failurePolicy, o.minCopies, o.maxCopies].filter((x) => x !== null).length + (o.nodeIds.length ? 1 : 0)
     return n === 0 ? "Follows the settings" : `${n} ${n === 1 ? "override" : "overrides"}`
   }
   return (
@@ -204,8 +204,8 @@ function OverrideForm({ app, initial, onSaved }: { app: App; initial: Overrides;
   const save = useAction(() => api("PUT", `/apps/${app.id}/overrides`, v), onSaved)
   const set = (change: Partial<Overrides>) => setV({ ...v, ...change })
   const number = (n: number) => (Number.isNaN(n) ? null : n)
-  const strategies = { sequential: "One server after another", canary: "Canary" } as const
-  const policies = { rollback: "Roll every server back", abort: "Stop where it is" } as const
+  const strategies = { sequential: "One copy after another", canary: "Canary" } as const
+  const policies = { rollback: "Roll every copy back", abort: "Stop where it is" } as const
   const standard = (text?: string) => `Standard${text ? ` (${text.toLowerCase()})` : ""}`
   return (
     <form
@@ -220,8 +220,8 @@ function OverrideForm({ app, initial, onSaved }: { app: App; initial: Overrides;
         <p className="text-muted-foreground">
           {v.nodeIds.length
             ? app.multiServer
-              ? "Pinned to these servers, in this order."
-              : "Runs on one of these servers, because its owner turned off multiple servers."
+              ? "Its copies only go to these servers."
+              : "Runs as one copy on one of these servers: its owner turned off multiple servers."
             : "Harbour chooses. Add servers to pin the project to them."}
         </p>
         <ol className="flex flex-col gap-2 empty:hidden">
@@ -246,6 +246,12 @@ function OverrideForm({ app, initial, onSaved }: { app: App; initial: Overrides;
         </div>
       </div>
       <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+        {app.multiServer && (
+          <>
+            <NumberField label="Fewest copies" placeholder={String(settings?.scaling.minCopies ?? "")} value={v.minCopies} onChange={(n) => set({ minCopies: number(n) })} />
+            <NumberField label="Most copies" placeholder={String(settings?.scaling.maxCopies ?? "")} value={v.maxCopies} onChange={(n) => set({ maxCopies: number(n) })} />
+          </>
+        )}
         <NumberField label="Memory" unit="MB" placeholder={String(settings?.limits.memoryMb ?? "")} value={v.memoryMb} onChange={(n) => set({ memoryMb: number(n) })} />
         <NumberField label="CPU" unit="millicores" placeholder={String(settings?.limits.cpuMillis ?? "")} value={v.cpuMillis} onChange={(n) => set({ cpuMillis: number(n) })} />
         <NumberField label="Healthy within" unit="seconds" placeholder={String(settings?.limits.healthTimeout ?? "")} value={v.healthTimeout} onChange={(n) => set({ healthTimeout: number(n) })} />
@@ -261,7 +267,7 @@ function OverrideForm({ app, initial, onSaved }: { app: App; initial: Overrides;
             </Select>
           )}
         </Field>
-        <Field label="If a server fails">
+        <Field label="If a copy fails">
           {(id) => (
             <Select id={id} value={v.failurePolicy ?? ""} onChange={(e) => set({ failurePolicy: (e.target.value || null) as Overrides["failurePolicy"] })}>
               <option value="">{standard(policies[settings?.rollout.failurePolicy as keyof typeof policies])}</option>
@@ -279,7 +285,7 @@ function OverrideForm({ app, initial, onSaved }: { app: App; initial: Overrides;
         <Button size="sm" disabled={save.isPending}>
           Save
         </Button>
-        <span className="text-muted-foreground">Empty fields follow the settings. Applies from the next deployment.</span>
+        <span className="text-muted-foreground">Empty fields follow the settings. The number of copies changes at once, the rest with the next deployment.</span>
         <ErrorText error={save.error} />
       </div>
     </form>

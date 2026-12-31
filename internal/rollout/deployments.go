@@ -23,6 +23,7 @@ type Engine struct {
 	Pool    *pgxpool.Pool
 	Apps    *apps.Service
 	DataDir string
+	usage   usage
 	// GitHubSource returns a clone URL and a short-lived token for an app.
 	GitHubSource func(ctx context.Context, appID string) (cloneURL, token string, err error)
 }
@@ -31,7 +32,8 @@ func (e *Engine) config() *settings.Current { return e.Apps.Config.Get() }
 
 // frozen is the part of an app's configuration a deployment is pinned to.
 type frozen struct {
-	NodeIDs       []string `json:"nodeIds"`
+	NodeIDs       []string `json:"nodeIds"`          // one per copy; chosen when the deployment begins
+	Copies        int      `json:"copies,omitempty"` // wanted by scaling
 	Strategy      string   `json:"strategy"`
 	SoakSeconds   int      `json:"soakSeconds"`
 	FailurePolicy string   `json:"failurePolicy"`
@@ -40,6 +42,8 @@ type frozen struct {
 	ContainerPort int      `json:"containerPort"`
 	MemoryMB      int64    `json:"memoryMb"`
 	CPUMillis     int64    `json:"cpuMillis"`
+	BaseMemoryMB  int64    `json:"baseMemoryMb"` // before scaling raised them
+	BaseCPUMillis int64    `json:"baseCpuMillis"`
 	PIDs          int64    `json:"pids"`
 	LogMB         int      `json:"logMb"`
 	Dockerfile    string   `json:"dockerfile"`
@@ -60,7 +64,6 @@ type Request struct {
 func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, error) {
 	var (
 		s                     frozen
-		multi                 bool
 		ownerUser, ownerOrg   *string
 		subdomain, sourceType string
 		deleting              bool
@@ -70,24 +73,26 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 	c := e.config()
 	s.PIDs, s.LogMB = int64(c.Limits.PIDs), c.Limits.LogMB
 	err := tx.QueryRow(ctx, `
-		SELECT owner_user_id, owner_org_id, subdomain, source_type, deleting_at IS NOT NULL, multi_server,
+		SELECT owner_user_id, owner_org_id, subdomain, source_type, deleting_at IS NOT NULL,
 		       coalesce(strategy, $2), coalesce(canary_soak_seconds, $3), coalesce(failure_policy, $4),
 		       healthcheck_path, coalesce(healthcheck_timeout_s, $5), container_port, coalesce(memory_mb, $6), coalesce(cpu_millis, $7), dockerfile_path
 		FROM apps WHERE id = $1 FOR UPDATE`, r.AppID, c.Rollout.Strategy, c.Rollout.SoakSeconds, c.Rollout.FailurePolicy,
 		c.Limits.HealthTimeout, c.Limits.MemoryMB, c.Limits.CPUMillis).
-		Scan(&ownerUser, &ownerOrg, &subdomain, &sourceType, &deleting, &multi, &s.Strategy, &s.SoakSeconds, &s.FailurePolicy,
+		Scan(&ownerUser, &ownerOrg, &subdomain, &sourceType, &deleting, &s.Strategy, &s.SoakSeconds, &s.FailurePolicy,
 			&s.HealthPath, &s.HealthTimeout, &s.ContainerPort, &s.MemoryMB, &s.CPUMillis, &s.Dockerfile)
 	if err != nil {
 		return "", apperr.FromDB(err)
 	}
-	if s.NodeIDs, err = place(ctx, tx, r.AppID, multi); err != nil {
+	s.NodeIDs, s.BaseMemoryMB, s.BaseCPUMillis = []string{}, s.MemoryMB, s.CPUMillis
+	servers, err := candidates(ctx, tx, r.AppID)
+	if err != nil {
 		return "", err
 	}
 	if r.Kind != "teardown" {
 		if deleting {
 			return "", apperr.Conflict("this app is being deleted")
 		}
-		if len(s.NodeIDs) == 0 {
+		if len(servers) == 0 {
 			return "", apperr.Conflict("no server is available for this project; ask an administrator")
 		}
 		// Grants may have been withdrawn since the app was created.
@@ -122,39 +127,14 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 	}
 	var id string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO deployments (app_id, number, kind, trigger, triggered_by, commit_sha, commit_message, image_ref, image_digest, config)
-		SELECT $1, coalesce(max(number), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9 FROM deployments WHERE app_id = $1
+		INSERT INTO deployments (app_id, number, kind, trigger, triggered_by, commit_sha, commit_message, image_ref, image_digest, config, env_enc)
+		SELECT $1, coalesce(max(number), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT env_enc FROM apps WHERE id = $1) FROM deployments WHERE app_id = $1
 		RETURNING id`, r.AppID, r.Kind, r.Trigger, r.UserID, sha, message, imageRef, digest, config).Scan(&id)
 	if err != nil {
 		return "", err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO jobs (app_id, deployment_id) VALUES ($1, $2)`, r.AppID, id)
 	return id, err
-}
-
-// place chooses servers: the ones an administrator pinned the app to, or else
-// those that take apps and are online. An app that must not be split gets one
-// server and stays there while it can.
-func place(ctx context.Context, tx pgx.Tx, appID string, multi bool) ([]string, error) {
-	rows, err := tx.Query(ctx, `
-		WITH pinned AS (SELECT node_id, position FROM app_nodes WHERE app_id = $1),
-		eligible AS (
-		  SELECT node_id AS id, position FROM pinned
-		  UNION ALL
-		  SELECT id, position FROM nodes
-		  WHERE NOT EXISTS (SELECT 1 FROM pinned) AND accepts_apps AND disabled_at IS NULL AND last_seen_at > now() - interval '45 seconds')
-		SELECT e.id::text FROM eligible e
-		ORDER BY
-		  CASE WHEN NOT $2 THEN (SELECT count(*) FROM app_instances WHERE app_id = $1 AND node_id = e.id AND state = 'live') END DESC,
-		  CASE WHEN NOT $2 THEN
-		    (SELECT count(*) FROM app_instances WHERE node_id = e.id AND state = 'live') +
-		    (SELECT count(*) FROM deployments WHERE finished_at IS NULL AND app_id <> $1 AND config->'nodeIds' ? e.id::text) END,
-		  e.position, e.id
-		LIMIT CASE WHEN NOT $2 THEN 1 END`, appID, multi)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.AppendRows([]string{}, rows, pgx.RowTo[string])
 }
 
 // LogNodes lists the servers that have, or are about to have, containers of an app.
@@ -235,12 +215,12 @@ type Step struct {
 }
 
 const selectDeployment = `
-	SELECT d.id, d.app_id, d.number, d.kind, d.trigger, u.display_name, d.commit_sha, d.commit_message, d.image_digest,
+	SELECT d.id, d.app_id, coalesce(d.number, 0), d.kind, d.trigger, u.display_name, d.commit_sha, d.commit_message, d.image_digest,
 	       d.status, d.error, d.created_at, d.started_at, d.finished_at
 	FROM deployments d LEFT JOIN users u ON u.id = d.triggered_by `
 
 func (e *Engine) List(ctx context.Context, appID string) ([]Deployment, error) {
-	rows, err := e.Pool.Query(ctx, selectDeployment+`WHERE d.app_id = $1 ORDER BY d.number DESC LIMIT 50`, appID)
+	rows, err := e.Pool.Query(ctx, selectDeployment+`WHERE d.app_id = $1 AND d.kind <> 'scale' ORDER BY d.number DESC LIMIT 50`, appID)
 	if err != nil {
 		return nil, err
 	}

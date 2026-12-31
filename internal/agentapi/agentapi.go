@@ -7,6 +7,7 @@ import "time"
 const (
 	PollTimeout   = 25 * time.Second // how long the control plane holds a poll open
 	LeaseDuration = 60 * time.Second // a step is retried if its agent is silent this long
+	UsageInterval = 5 * time.Second  // between two usage reports
 )
 
 type PollRequest struct {
@@ -19,11 +20,13 @@ type Task struct {
 	Attempt      int     `json:"attempt"`
 	NodeID       string  `json:"nodeId"`
 	AppID        string  `json:"appId"`
-	DeploymentID string  `json:"deploymentId"`
+	DeploymentID string  `json:"deploymentId"` // the version to run
+	Slot         int     `json:"slot"`         // which copy of the app
 	Build        *Build  `json:"build,omitempty"`
 	Start        *Start  `json:"start,omitempty"`
 	Soak         *Soak   `json:"soak,omitempty"`
-	Retire       *Retire `json:"retire,omitempty"`
+	Resize       *Resize `json:"resize,omitempty"`
+	Retire       *Retire `json:"clean,omitempty"` // agents that only know "retire" would remove too much
 }
 
 type Credentials struct {
@@ -63,10 +66,36 @@ type Soak struct {
 	Seconds     int    `json:"seconds"`
 }
 
-// Retire removes this app's containers on the node, except one deployment's.
+// Resize changes the limits of a running container.
+type Resize struct {
+	ContainerID string `json:"containerId"`
+	MemoryMB    int64  `json:"memoryMb"`
+	CPUMillis   int64  `json:"cpuMillis"`
+}
+
+// Retire removes this app's containers on the node, except the listed ones.
 type Retire struct {
-	KeepDeploymentID string `json:"keepDeploymentId"`
-	DrainSeconds     int    `json:"drainSeconds"`
+	Keep         []string `json:"keep"` // container IDs
+	DrainSeconds int      `json:"drainSeconds"`
+}
+
+// UsageReport says what the containers of a node use, and what it has.
+type UsageReport struct {
+	CPUs       int     `json:"cpus"`
+	MemoryMB   int64   `json:"memoryMb"`
+	Containers []Usage `json:"containers"`
+}
+
+type Usage struct {
+	ContainerID string  `json:"containerId"`
+	CPUMillis   float64 `json:"cpuMillis"` // since the previous report
+	MemoryBytes uint64  `json:"memoryBytes"`
+}
+
+// UsageReply tells an agent which node it is: several agents may share a
+// Docker daemon, and each reports only its own containers.
+type UsageReply struct {
+	NodeID string `json:"nodeId"`
 }
 
 type Result struct {
@@ -112,6 +141,7 @@ type AppLogLine struct {
 	At           time.Time `json:"at"`
 	Stream       string    `json:"stream"` // stdout or stderr
 	DeploymentID string    `json:"deploymentId"`
+	Slot         int       `json:"slot"`
 	Line         string    `json:"line"`
 }
 

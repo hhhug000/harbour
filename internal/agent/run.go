@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,8 +27,8 @@ const (
 // start runs the new version beside the old one and waits until it is healthy.
 func (j *job) start(ctx context.Context) (string, int, error) {
 	spec := j.Start
-	node, dep := labelNode+"="+j.NodeID, labelDeployment+"="+j.DeploymentID
-	if err := j.removeAll(ctx, labelManaged, node, dep); err != nil { // from an interrupted attempt
+	node, dep, slot := labelNode+"="+j.NodeID, labelDeployment+"="+j.DeploymentID, labelSlot+"="+strconv.Itoa(j.Slot)
+	if err := j.removeAll(ctx, labelManaged, node, dep, slot); err != nil { // from an interrupted attempt
 		return "", 0, err
 	}
 	if err := j.ensureImage(ctx, spec.Image, spec.Registry); err != nil {
@@ -54,7 +55,11 @@ func (j *job) start(ctx context.Context) (string, int, error) {
 
 func (j *job) createAndStart(ctx context.Context, netName string) (string, int, error) {
 	spec := j.Start
-	memory := spec.MemoryMB << 20
+	limits, err := j.limits(ctx, spec.MemoryMB, spec.CPUMillis)
+	if err != nil {
+		return "", 0, err
+	}
+	limits.PidsLimit = &spec.PIDs
 	inner, err := network.ParsePort(fmt.Sprintf("%d/tcp", spec.ContainerPort))
 	if err != nil {
 		return "", 0, err
@@ -66,17 +71,17 @@ func (j *job) createAndStart(ctx context.Context, netName string) (string, int, 
 	for range 20 {
 		port := portMin + rand.IntN(portCount)
 		created, err := j.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
-			Name: fmt.Sprintf("harbour-%.8s-%.8s-%.4s", j.AppID, j.DeploymentID, j.NodeID),
+			Name: fmt.Sprintf("harbour-%.8s-%.8s-%.4s-%d", j.AppID, j.DeploymentID, j.NodeID, j.Slot+1),
 			Config: &container.Config{
 				Image: spec.Image, Env: env, ExposedPorts: network.PortSet{inner: struct{}{}},
-				Labels: map[string]string{labelManaged: "", labelNode: j.NodeID, labelApp: j.AppID, labelDeployment: j.DeploymentID},
+				Labels: map[string]string{labelManaged: "", labelNode: j.NodeID, labelApp: j.AppID, labelDeployment: j.DeploymentID, labelSlot: strconv.Itoa(j.Slot)},
 			},
 			HostConfig: &container.HostConfig{
 				NetworkMode:   container.NetworkMode(netName),
 				PortBindings:  network.PortMap{inner: {{HostIP: j.advertise, HostPort: strconv.Itoa(port)}}},
 				RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
 				SecurityOpt:   []string{"no-new-privileges:true"},
-				Resources:     container.Resources{Memory: memory, MemorySwap: memory, NanoCPUs: spec.CPUMillis * 1e6, PidsLimit: &spec.PIDs},
+				Resources:     limits,
 				LogConfig:     container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": fmt.Sprintf("%dm", max(1, spec.LogMB/3)), "max-file": "3"}},
 			},
 		})
@@ -93,6 +98,29 @@ func (j *job) createAndStart(ctx context.Context, netName string) (string, int, 
 		}
 	}
 	return "", 0, errors.New("could not find a free port")
+}
+
+// limits never asks for more CPU than the server has: Docker refuses that.
+func (a *Agent) limits(ctx context.Context, memoryMB, cpuMillis int64) (container.Resources, error) {
+	info, err := a.docker.Info(ctx, client.InfoOptions{})
+	if err != nil {
+		return container.Resources{}, fmt.Errorf("docker info: %w", err)
+	}
+	return container.Resources{
+		Memory: memoryMB << 20, MemorySwap: memoryMB << 20, NanoCPUs: min(cpuMillis*1e6, int64(info.Info.NCPU)*1e9),
+	}, nil
+}
+
+// resize changes the limits of a container without restarting it.
+func (j *job) resize(ctx context.Context) error {
+	limits, err := j.limits(ctx, j.Resize.MemoryMB, j.Resize.CPUMillis)
+	if err != nil {
+		return err
+	}
+	if _, err := j.docker.ContainerUpdate(ctx, j.Resize.ContainerID, client.ContainerUpdateOptions{Resources: &limits}); err != nil {
+		return fmt.Errorf("change limits: %w", err)
+	}
+	return nil
 }
 
 var probe = &http.Client{
@@ -179,7 +207,7 @@ func (j *job) retire(ctx context.Context) error {
 	}
 	var old []container.Summary
 	for _, c := range list.Items {
-		if c.Labels[labelDeployment] != j.Retire.KeepDeploymentID {
+		if !slices.Contains(j.Retire.Keep, c.ID) {
 			old = append(old, c)
 		}
 	}
@@ -200,7 +228,7 @@ func (j *job) retire(ctx context.Context) error {
 		j.docker.ImageRemove(ctx, c.ImageID, client.ImageRemoveOptions{}) // refused while in use
 		j.log("system", "Removed old container %.12s", c.ID)
 	}
-	if j.Retire.KeepDeploymentID == "" {
+	if len(j.Retire.Keep) == 0 {
 		j.docker.NetworkRemove(ctx, "harbour-app-"+j.AppID, client.NetworkRemoveOptions{}) // likewise
 	}
 	return nil

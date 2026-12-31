@@ -18,6 +18,7 @@ type appLogLine struct {
 	Stream string    `json:"stream"`
 	Server string    `json:"server"`
 	Number int       `json:"number"` // the deployment that wrote it
+	Copy   int       `json:"copy"`
 	Line   string    `json:"line"`
 }
 
@@ -79,7 +80,7 @@ func (h *appHandler) logs(c *gin.Context) {
 			lines, skipped := view.Take()
 			out := make([]appLogLine, 0, len(lines))
 			for _, l := range lines {
-				out = append(out, appLogLine{l.At, l.Stream, nodes[l.NodeID], number(l.DeploymentID), l.Line})
+				out = append(out, appLogLine{l.At, l.Stream, nodes[l.NodeID], number(l.DeploymentID), l.Slot + 1, l.Line})
 			}
 			if !send("lines", gin.H{"lines": out, "skipped": skipped}) {
 				return

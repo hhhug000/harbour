@@ -75,6 +75,7 @@ func (e *Engine) Run(ctx context.Context, workers int) error {
 			}
 		})
 	}
+	wg.Go(func() { e.scale(ctx) })
 	wg.Wait()
 	return nil
 }
@@ -134,26 +135,27 @@ type deployment struct {
 	id, appID, kind, status string
 	outcome                 *string
 	cancel                  bool
+	version                 string // whose image it runs: its own, unless it scales
 	s                       frozen
 }
 
 type step struct {
 	ID, Kind, State string
 	NodeID          *string
-	Position        int
+	Slot            *int
 }
 
 func (e *Engine) load(ctx context.Context, id string) (d deployment, steps []step, err error) {
 	var raw []byte
 	d.id = id
-	if err = e.Pool.QueryRow(ctx, `SELECT app_id, kind, status, outcome, cancel_requested, config FROM deployments WHERE id = $1`, id).
-		Scan(&d.appID, &d.kind, &d.status, &d.outcome, &d.cancel, &raw); err != nil {
+	if err = e.Pool.QueryRow(ctx, `SELECT app_id, kind, status, outcome, cancel_requested, coalesce(version_id, id), config FROM deployments WHERE id = $1`, id).
+		Scan(&d.appID, &d.kind, &d.status, &d.outcome, &d.cancel, &d.version, &raw); err != nil {
 		return
 	}
 	if err = json.Unmarshal(raw, &d.s); err != nil {
 		return
 	}
-	rows, err := e.Pool.Query(ctx, `SELECT id, kind, state, node_id, position FROM deployment_steps WHERE deployment_id = $1 ORDER BY position`, id)
+	rows, err := e.Pool.Query(ctx, `SELECT id, kind, state, node_id, slot FROM deployment_steps WHERE deployment_id = $1 ORDER BY position`, id)
 	if err != nil {
 		return
 	}
@@ -266,43 +268,73 @@ func (e *Engine) supersede(ctx context.Context, d deployment) (bool, error) {
 
 func (e *Engine) plan(ctx context.Context, d deployment) error {
 	return pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) error {
-		// Servers with containers to clean up, including ones no longer listed.
-		rows, err := tx.Query(ctx, `
-			SELECT DISTINCT node_id::text FROM app_instances WHERE app_id = $1 AND node_id::text <> ALL($2)`, d.appID, d.s.NodeIDs)
-		if err != nil {
-			return err
-		}
-		former, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			return err
-		}
+		var err error
 		position := 0
-		add := func(kind string, node *string) {
+		add := func(kind string, node *string, slot *int) {
 			if err == nil {
-				_, err = tx.Exec(ctx, `INSERT INTO deployment_steps (deployment_id, position, kind, node_id) VALUES ($1, $2, $3, $4)`, d.id, position, kind, node)
+				_, err = tx.Exec(ctx, `INSERT INTO deployment_steps (deployment_id, position, kind, node_id, slot) VALUES ($1, $2, $3, $4, $5)`,
+					d.id, position, kind, node, slot)
 				position++
 			}
 		}
-		if d.kind == "deploy" {
-			add("fetch", nil)
-			add("build", nil) // the builder is chosen when the build starts
-		}
-		if d.kind != "teardown" {
-			for i := range d.s.NodeIDs {
-				node := &d.s.NodeIDs[i]
-				add("start", node)
-				add("promote", node)
-				if i == 0 && d.s.Strategy == "canary" && len(d.s.NodeIDs) > 1 && d.s.SoakSeconds > 0 {
-					add("soak", node)
+		switch d.kind {
+		case "scale":
+			if planErr := e.planScale(ctx, tx, &d, add); planErr != nil {
+				return planErr
+			}
+		case "teardown":
+			d.s.NodeIDs = nil
+		default:
+			if err := e.arrange(ctx, tx, &d); err != nil {
+				return err
+			}
+			if len(d.s.NodeIDs) == 0 {
+				_, err := tx.Exec(ctx, `UPDATE deployments SET outcome = 'failed', error = 'no server is available', started_at = now() WHERE id = $1`, d.id)
+				return err
+			}
+			if d.kind == "deploy" {
+				add("fetch", nil, nil)
+				add("build", nil, nil) // the builder is chosen when the build starts
+			}
+			for slot := range d.s.NodeIDs {
+				node := &d.s.NodeIDs[slot]
+				add("start", node, &slot)
+				add("promote", node, &slot)
+				if slot == 0 && d.s.Strategy == "canary" && d.s.SoakSeconds > 0 {
+					add("soak", node, &slot)
 				}
 			}
 		}
-		for _, node := range append(append([]string{}, d.s.NodeIDs...), former...) {
-			add("retire", &node)
+		if err != nil {
+			return err
 		}
-		if err == nil {
-			_, err = tx.Exec(ctx, `UPDATE deployments SET started_at = now() WHERE id = $1`, d.id)
+		if d.kind != "scale" {
+			// Every server with containers to clean up. One that is offline is
+			// cleaned once it is back, unless the app itself is going.
+			rows, err := tx.Query(ctx, `
+				SELECT n.id::text FROM nodes n
+				WHERE n.id::text = ANY($2) OR (EXISTS (SELECT 1 FROM app_instances WHERE app_id = $1 AND node_id = n.id)
+				  AND ($3 OR n.last_seen_at > now() - interval '45 seconds'))
+				ORDER BY n.position, n.id`, d.appID, d.s.NodeIDs, d.kind == "teardown")
+			if err != nil {
+				return err
+			}
+			nodes, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return err
+			}
+			for i := range nodes {
+				add("retire", &nodes[i], nil)
+			}
 		}
+		if err != nil {
+			return err
+		}
+		config, err := json.Marshal(d.s)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE deployments SET started_at = now(), config = $2 WHERE id = $1`, d.id, config)
 		return err
 	})
 }
@@ -345,8 +377,8 @@ func (e *Engine) fail(ctx context.Context, d deployment, reason string) error {
 		// Clean up only where this deployment got as far as starting.
 		_, err := tx.Exec(ctx, `
 			INSERT INTO deployment_steps (deployment_id, position, kind, node_id)
-			SELECT $1, (SELECT max(position) FROM deployment_steps WHERE deployment_id = $1) + row_number() OVER (ORDER BY position), 'retire', node_id
-			FROM deployment_steps WHERE deployment_id = $1 AND kind = 'start' AND started_at IS NOT NULL`, d.id)
+			SELECT $1, (SELECT max(position) FROM deployment_steps WHERE deployment_id = $1) + row_number() OVER (ORDER BY min(position)), 'retire', node_id
+			FROM deployment_steps WHERE deployment_id = $1 AND kind = 'start' AND started_at IS NOT NULL GROUP BY node_id`, d.id)
 		return err
 	})
 }
@@ -369,8 +401,24 @@ func (e *Engine) finish(ctx context.Context, d deployment) error {
 		_, err := e.Pool.Exec(ctx, `DELETE FROM apps WHERE id = $1`, d.appID)
 		return err
 	}
-	_, err := e.Pool.Exec(ctx, `UPDATE deployments SET status = $2, finished_at = now() WHERE id = $1`, d.id, status)
-	return err
+	return pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) error {
+		if d.kind == "scale" && status == "succeeded" { // the next deployment starts with these limits
+			if _, err := tx.Exec(ctx, `
+				UPDATE apps SET raised_memory_mb = CASE WHEN $2::bigint > $3::bigint THEN $2 END,
+				  raised_cpu_millis = CASE WHEN $4::bigint > $5::bigint THEN $4 END WHERE id = $1`,
+				d.appID, d.s.MemoryMB, d.s.BaseMemoryMB, d.s.CPUMillis, d.s.BaseCPUMillis); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE deployments SET status = $2, finished_at = now() WHERE id = $1`, d.id, status); err != nil {
+			return err
+		}
+		// Keep variables only for versions that still run.
+		_, err := tx.Exec(ctx, `
+			UPDATE deployments d SET env_enc = NULL WHERE app_id = $1 AND env_enc IS NOT NULL AND finished_at IS NOT NULL
+			  AND NOT EXISTS (SELECT 1 FROM app_instances WHERE deployment_id = d.id AND state = 'live')`, d.appID)
+		return err
+	})
 }
 
 func (e *Engine) setStatus(ctx context.Context, id, status string) error {
@@ -392,7 +440,11 @@ func (e *Engine) execute(ctx context.Context, d deployment, s step) error {
 			return err
 		}
 	case "promote":
-		if err := e.promote(ctx, d, *s.NodeID); err != nil {
+		if err := e.promote(ctx, d, *s.Slot); err != nil {
+			return internal(err)
+		}
+	case "release":
+		if _, err := e.Pool.Exec(ctx, `UPDATE app_instances SET state = 'retired' WHERE app_id = $1 AND slot = $2 AND state = 'live'`, d.appID, *s.Slot); err != nil {
 			return internal(err)
 		}
 	case "restore":
@@ -408,18 +460,25 @@ func (e *Engine) execute(ctx context.Context, d deployment, s step) error {
 	return internal(e.setState(ctx, s.ID, "succeeded", ""))
 }
 
-// promote points the hostname at the new container on one server.
-func (e *Engine) promote(ctx context.Context, d deployment, nodeID string) error {
+// promote sends traffic to the new container of one copy instead of the old one.
+func (e *Engine) promote(ctx context.Context, d deployment, slot int) error {
 	return pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
-			UPDATE app_instances SET state = 'retired' WHERE app_id = $1 AND node_id = $2 AND state = 'live' AND deployment_id <> $3`, d.appID, nodeID, d.id); err != nil {
+		var id string
+		err := tx.QueryRow(ctx, `
+			SELECT id FROM app_instances WHERE app_id = $1 AND slot = $2 AND deployment_id = $3 AND state IN ('healthy','live')
+			ORDER BY state = 'healthy' DESC LIMIT 1`, d.appID, slot, d.version).Scan(&id) // live: this step was interrupted
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("no healthy container to promote as copy %d", slot+1)
+		}
+		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `
-			UPDATE app_instances SET state = 'live' WHERE node_id = $1 AND deployment_id = $2 AND state IN ('healthy','live')`, nodeID, d.id)
-		if err == nil && tag.RowsAffected() != 1 {
-			err = fmt.Errorf("no healthy container to promote on node %s", nodeID)
+		if _, err := tx.Exec(ctx, `
+			UPDATE app_instances SET state = 'retired', retired_by = $4 WHERE app_id = $1 AND slot = $2 AND state = 'live' AND id <> $3`,
+			d.appID, slot, id, d.id); err != nil {
+			return err
 		}
+		_, err = tx.Exec(ctx, `UPDATE app_instances SET state = 'live' WHERE id = $1`, id)
 		return err
 	})
 }
@@ -427,19 +486,10 @@ func (e *Engine) promote(ctx context.Context, d deployment, nodeID string) error
 // restore undoes every promotion. The old containers are still running.
 func (e *Engine) restore(ctx context.Context, d deployment) error {
 	return pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `UPDATE app_instances SET state = 'failed' WHERE deployment_id = $1 AND state = 'live' RETURNING node_id::text`, d.id)
-		if err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE app_instances SET state = 'failed' WHERE deployment_id = $1 AND state = 'live'`, d.id); err != nil {
 			return err
 		}
-		nodes, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `
-			UPDATE app_instances SET state = 'live' WHERE id IN (
-			  SELECT DISTINCT ON (i.node_id) i.id FROM app_instances i JOIN deployments d ON d.id = i.deployment_id
-			  WHERE i.app_id = $1 AND i.node_id::text = ANY($2) AND i.state = 'retired'
-			  ORDER BY i.node_id, d.number DESC)`, d.appID, nodes)
+		_, err := tx.Exec(ctx, `UPDATE app_instances SET state = 'live', retired_by = NULL WHERE retired_by = $1 AND state = 'retired'`, d.id)
 		return err
 	})
 }
@@ -469,8 +519,16 @@ func (e *Engine) remote(ctx context.Context, d deployment, s step) error {
 					return internal(err)
 				}
 			}
+			// Remember the container before it exists, so that it is found and
+			// removed even if its server disappears now.
+			if _, err := e.Pool.Exec(ctx, `
+				INSERT INTO app_instances (app_id, node_id, deployment_id, slot, state) SELECT $1, $2, $3, $4, 'starting'
+				WHERE NOT EXISTS (SELECT 1 FROM app_instances WHERE node_id = $2 AND deployment_id = $3 AND slot = $4 AND state = 'starting')`,
+				d.appID, *s.NodeID, d.version, *s.Slot); err != nil {
+				return internal(err)
+			}
 		case "retire":
-			if d.outcome == nil { // stop routing to anything this rollout replaced
+			if d.outcome == nil && d.kind != "scale" { // stop routing to anything this rollout replaced
 				if _, err := e.Pool.Exec(ctx, `
 					UPDATE app_instances SET state = 'retired' WHERE app_id = $1 AND state = 'live' AND (deployment_id <> $2 OR $3)`,
 					d.appID, d.id, d.kind == "teardown"); err != nil {

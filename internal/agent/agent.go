@@ -24,6 +24,7 @@ const (
 	labelNode       = "harbour.node"
 	labelApp        = "harbour.app"
 	labelDeployment = "harbour.deployment"
+	labelSlot       = "harbour.slot"
 	labelBuilder    = "harbour.builder"
 )
 
@@ -67,6 +68,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	wg.Go(func() { a.serveLogs(ctx) })
+	wg.Go(func() { a.reportUsage(ctx) })
 	slots := make(chan struct{}, maxTasks)
 	connected := false
 	for {
@@ -229,6 +231,8 @@ func (a *Agent) runTask(parent context.Context, task agentapi.Task) {
 			result.ContainerID, result.HostPort, err = j.start(ctx)
 		case task.Soak != nil:
 			err = j.soak(ctx)
+		case task.Resize != nil:
+			err = j.resize(ctx)
 		case task.Retire != nil:
 			err = j.retire(ctx)
 		default:

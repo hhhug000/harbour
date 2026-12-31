@@ -5,6 +5,7 @@ import { Link, useNavigate, useParams } from "react-router"
 
 import { Dot, ErrorText, Field, list, PageTitle, Status, useAction } from "@/components/common"
 import { ProjectForm } from "@/components/project-form"
+import { Scaling } from "@/components/scaling"
 import { Button } from "@/components/ui/button"
 import { Card, CardBody, CardFooter, CardHeader } from "@/components/ui/card"
 import { Confirm } from "@/components/ui/confirm"
@@ -78,7 +79,7 @@ export function Overview() {
     ],
     ["Status", a.live.length ? <Dot tone="good">Live</Dot> : <Dot tone="neutral">Not running</Dot>],
     ["Version", versions.length ? versions.map((n) => `#${n}`).join(" and ") : "None"],
-    ["Running on", a.live.length ? a.live.map((l) => l.nodeName).join(", ") : "No server"],
+    ["Running on", a.live.length ? [...new Set(a.live.map((l) => l.nodeName))].join(", ") : "No server"],
     ["Source", a.sourceType === "zip" ? "ZIP upload" : a.sourceType === "git" ? a.gitUrl : `GitHub, branch ${a.gitBranch}`],
     ["Owner", a.owner],
   ]
@@ -112,6 +113,7 @@ export function Overview() {
           </Link>
         </CardFooter>
       </Card>
+      <Scaling app={a.id} />
       <DeploymentList app={a} limit={5} />
     </>
   )

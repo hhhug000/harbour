@@ -54,6 +54,8 @@ type Overrides struct {
 	Strategy      *string  `json:"strategy"`
 	SoakSeconds   *int     `json:"soakSeconds"`
 	FailurePolicy *string  `json:"failurePolicy"`
+	MinCopies     *int     `json:"minCopies"`
+	MaxCopies     *int     `json:"maxCopies"`
 	NodeIDs       []string `json:"nodeIds"` // in rollout order
 }
 
@@ -106,13 +108,13 @@ type UpdateRequest struct {
 const selectApp = `
 	SELECT a.id, a.owner_user_id, a.owner_org_id, a.name, a.subdomain, a.hostname, a.source_type, a.git_url, a.git_branch,
 	       a.github_repo_id, a.git_token_enc IS NOT NULL, a.auto_deploy, a.dockerfile_path, a.container_port, a.memory_mb,
-	       a.cpu_millis, a.strategy, a.canary_soak_seconds, a.failure_policy, a.healthcheck_path, a.healthcheck_timeout_s, a.multi_server,
+	       a.cpu_millis, a.strategy, a.canary_soak_seconds, a.failure_policy, a.healthcheck_path, a.healthcheck_timeout_s, a.multi_server, a.min_copies, a.max_copies,
 	       a.deleting_at IS NOT NULL, a.created_at,
 	       ARRAY(SELECT node_id::text FROM app_nodes WHERE app_id = a.id ORDER BY position),
 	       coalesce((SELECT display_name FROM users WHERE id = a.owner_user_id), (SELECT name FROM orgs WHERE id = a.owner_org_id)),
 	       (SELECT json_build_object('id', id, 'number', number, 'status', status, 'trigger', trigger, 'commitSha', commit_sha,
-	          'commitMessage', commit_message, 'createdAt', created_at) FROM deployments WHERE app_id = a.id ORDER BY number DESC LIMIT 1),
-	       (SELECT coalesce(json_agg(json_build_object('nodeId', n.id, 'nodeName', n.name, 'deploymentId', d.id, 'number', d.number) ORDER BY n.name), '[]')
+	          'commitMessage', commit_message, 'createdAt', created_at) FROM deployments WHERE app_id = a.id AND kind <> 'scale' ORDER BY number DESC LIMIT 1),
+	       (SELECT coalesce(json_agg(json_build_object('nodeId', n.id, 'nodeName', n.name, 'deploymentId', d.id, 'number', d.number) ORDER BY n.name, i.slot), '[]')
 	        FROM app_instances i JOIN nodes n ON n.id = i.node_id JOIN deployments d ON d.id = i.deployment_id
 	        WHERE i.app_id = a.id AND i.state = 'live')
 	FROM apps a`
@@ -123,7 +125,7 @@ func (s *Service) scan(row pgx.CollectableRow, admin bool) (App, error) {
 	var live, last []byte
 	err := row.Scan(&a.ID, &a.OwnerUserID, &a.OwnerOrgID, &a.Name, &a.Subdomain, &a.Hostname, &a.SourceType, &a.GitURL, &a.GitBranch,
 		&a.GitHubRepoID, &a.HasGitToken, &a.AutoDeploy, &a.DockerfilePath, &a.ContainerPort, &o.MemoryMB,
-		&o.CPUMillis, &o.Strategy, &o.SoakSeconds, &o.FailurePolicy, &a.HealthPath, &o.HealthTimeout, &a.MultiServer,
+		&o.CPUMillis, &o.Strategy, &o.SoakSeconds, &o.FailurePolicy, &a.HealthPath, &o.HealthTimeout, &a.MultiServer, &o.MinCopies, &o.MaxCopies,
 		&a.Deleting, &a.CreatedAt, &o.NodeIDs, &a.Owner, &last, &live)
 	if err != nil {
 		return a, err
@@ -285,10 +287,13 @@ func (s *Service) Override(ctx context.Context, id string, o Overrides) error {
 	if out(o.MemoryMB, 16, 1<<20) || out(o.CPUMillis, 10, 256_000) || out(o.HealthTimeout, 1, 1800) || out(o.SoakSeconds, 0, 86_400) {
 		return apperr.Invalid("a limit or timeout is out of range")
 	}
+	if out(o.MinCopies, 1, 100) || out(o.MaxCopies, 1, 100) || (o.MinCopies != nil && o.MaxCopies != nil && *o.MinCopies > *o.MaxCopies) {
+		return apperr.Invalid("the number of copies must be between 1 and 100, and the fewest cannot be more than the most")
+	}
 	return apperr.FromDB(pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
-			UPDATE apps SET memory_mb=$2, cpu_millis=$3, healthcheck_timeout_s=$4, strategy=$5, canary_soak_seconds=$6, failure_policy=$7
-			WHERE id::text = $1`, id, o.MemoryMB, o.CPUMillis, o.HealthTimeout, o.Strategy, o.SoakSeconds, o.FailurePolicy)
+			UPDATE apps SET memory_mb=$2, cpu_millis=$3, healthcheck_timeout_s=$4, strategy=$5, canary_soak_seconds=$6, failure_policy=$7, min_copies=$8, max_copies=$9
+			WHERE id::text = $1`, id, o.MemoryMB, o.CPUMillis, o.HealthTimeout, o.Strategy, o.SoakSeconds, o.FailurePolicy, o.MinCopies, o.MaxCopies)
 		if err != nil {
 			return err
 		}
@@ -394,10 +399,11 @@ func (s *Service) Env(ctx context.Context, appID string) (map[string]string, err
 	if err := s.Pool.QueryRow(ctx, `SELECT env_enc FROM apps WHERE id = $1`, appID).Scan(&sealed); err != nil {
 		return nil, apperr.FromDB(err)
 	}
-	return s.openEnv(sealed, appID)
+	return s.OpenEnv(sealed, appID)
 }
 
-func (s *Service) openEnv(sealed []byte, appID string) (map[string]string, error) {
+// OpenEnv decrypts a copy of an app's variables.
+func (s *Service) OpenEnv(sealed []byte, appID string) (map[string]string, error) {
 	env := map[string]string{}
 	if sealed == nil {
 		return env, nil
@@ -437,7 +443,7 @@ func (s *Service) ChangeEnv(ctx context.Context, u auth.User, id string, set map
 		if err := tx.QueryRow(ctx, `SELECT env_enc FROM apps WHERE id = $1 FOR UPDATE`, id).Scan(&sealed); err != nil {
 			return err
 		}
-		env, err := s.openEnv(sealed, id)
+		env, err := s.OpenEnv(sealed, id)
 		if err != nil {
 			return err
 		}

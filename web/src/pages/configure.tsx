@@ -186,22 +186,22 @@ export function Rollouts() {
             <Field label="Strategy">
               {(id) => (
                 <Select id={id} value={v.strategy} onChange={(e) => set({ strategy: e.target.value })}>
-                  <option value="sequential">One server after another</option>
-                  <option value="canary">Canary: watch the first server, then the rest</option>
+                  <option value="sequential">One copy after another</option>
+                  <option value="canary">Canary: watch the first copy, then update the rest</option>
                 </Select>
               )}
             </Field>
-            <Field label="If a server fails">
+            <Field label="If a copy fails">
               {(id) => (
                 <Select id={id} value={v.failurePolicy} onChange={(e) => set({ failurePolicy: e.target.value })}>
-                  <option value="rollback">Roll every server back</option>
-                  <option value="abort">Stop and leave finished servers updated</option>
+                  <option value="rollback">Roll every copy back</option>
+                  <option value="abort">Stop and leave finished copies updated</option>
                 </Select>
               )}
             </Field>
             <NumberField label="Watch the canary for" unit="seconds" value={v.soakSeconds} onChange={(soakSeconds) => set({ soakSeconds })} hint="Only used by the canary strategy." />
             <NumberField label="Let old versions finish for" unit="seconds" value={v.drainSeconds} onChange={(drainSeconds) => set({ drainSeconds })} hint="Open requests get this long before the old container stops." />
-            <NumberField label="Wait for an offline server" unit="seconds" value={v.offlineSeconds} onChange={(offlineSeconds) => set({ offlineSeconds })} hint="After this, the server counts as failed." />
+            <NumberField label="Wait for an offline server" unit="seconds" value={v.offlineSeconds} onChange={(offlineSeconds) => set({ offlineSeconds })} hint="After this, a rollout there fails and its projects are started on another server." />
           </CardBody>
         </Card>
       )}
@@ -260,7 +260,7 @@ export function Builds() {
 
 export function Limits() {
   return (
-    <SectionForm section="limits" title="Limits" description="What one copy of a project may use. Applies from each project's next deployment, unless it has an override.">
+    <SectionForm section="limits" title="Limits" description="What one copy of a project may use at first; Scaling sets how far that may grow. Applies from each project's next deployment, unless it has an override.">
       {(v, set) => (
         <Card>
           <CardBody className={two}>
@@ -271,6 +271,46 @@ export function Limits() {
             <NumberField label="Log kept on each server" unit="MB" value={v.logMb} onChange={(logMb) => set({ logMb })} hint="The oldest lines are dropped first." />
           </CardBody>
         </Card>
+      )}
+    </SectionForm>
+  )
+}
+
+export function ScalingSettings() {
+  return (
+    <SectionForm section="scaling" title="Scaling" description="Projects start small and grow while they are busy. Changes apply at once.">
+      {(v, set) => (
+        <>
+          <Card>
+            <CardHeader title="Automatic scaling" />
+            <CardBody>
+              <Switch
+                label="Follow the load"
+                hint="A project short of CPU gets another copy, on another server if one has room. At the most copies, its CPU limit is raised. A project short of memory gets a higher limit first. When it is quiet, this is undone step by step."
+                checked={v.enabled}
+                onCheckedChange={(enabled) => set({ enabled })}
+              />
+            </CardBody>
+          </Card>
+          <Card>
+            <CardHeader title="Size" description="Projects that may not run on multiple servers always have one copy; only their limits grow." />
+            <CardBody className={two}>
+              <NumberField label="Fewest copies" value={v.minCopies} onChange={(minCopies) => set({ minCopies })} hint="With 2, a project keeps answering when a server fails." />
+              <NumberField label="Most copies" value={v.maxCopies} onChange={(maxCopies) => set({ maxCopies })} />
+              <NumberField label="Highest memory limit" unit="MB" value={v.maxMemoryMb} onChange={(maxMemoryMb) => set({ maxMemoryMb })} hint="Per copy." />
+              <NumberField label="Highest CPU limit" unit="millicores" value={v.maxCpuMillis} onChange={(maxCpuMillis) => set({ maxCpuMillis })} hint="Per copy. 1000 is one core." />
+            </CardBody>
+          </Card>
+          <Card>
+            <CardHeader title="When" description="Compared with the current limits, on average over all copies." />
+            <CardBody className={two}>
+              <NumberField label="Grow when CPU reaches" unit="%" value={v.cpuPercent} onChange={(cpuPercent) => set({ cpuPercent })} />
+              <NumberField label="Grow when memory reaches" unit="%" value={v.memoryPercent} onChange={(memoryPercent) => set({ memoryPercent })} />
+              <NumberField label="For at least" unit="seconds" value={v.upSeconds} onChange={(upSeconds) => set({ upSeconds })} hint="Short peaks are ignored." />
+              <NumberField label="Shrink after being quiet for" unit="seconds" value={v.downSeconds} onChange={(downSeconds) => set({ downSeconds })} hint="Before each step down." />
+            </CardBody>
+          </Card>
+        </>
       )}
     </SectionForm>
   )

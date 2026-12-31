@@ -51,6 +51,8 @@ export interface Overrides {
   strategy: "sequential" | "canary" | null
   soakSeconds: number | null
   failurePolicy: "abort" | "rollback" | null
+  minCopies: number | null
+  maxCopies: number | null
   nodeIds: string[]
 }
 
@@ -66,6 +68,25 @@ export interface App extends Settings {
   live: { nodeId: string; nodeName: string; deploymentId: string; number: number }[]
   last: Pick<Deployment, "id" | "number" | "status" | "trigger" | "commitSha" | "commitMessage" | "createdAt"> | null
   overrides?: Overrides
+}
+
+export interface Scale {
+  enabled: boolean
+  minCopies: number
+  maxCopies: number
+  maxMemoryMb: number
+  maxCpuMillis: number
+  copies: {
+    copy: number
+    server: string
+    offline: boolean
+    number: number
+    memoryMb: number
+    cpuMillis: number
+    usedMemoryMb: number | null
+    usedCpuMillis: number | null
+  }[]
+  events: { id: string; status: string; reason: string; error: string | null; createdAt: string }[]
 }
 
 export interface Deployment {

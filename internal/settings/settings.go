@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ type Settings struct {
 	Rollout Rollout `json:"rollout"`
 	Builds  Builds  `json:"builds"`
 	Limits  Limits  `json:"limits"`
+	Scaling Scaling `json:"scaling"`
 	GitHub  GitHub  `json:"github"`
 }
 
@@ -86,6 +88,20 @@ type Limits struct {
 	LogMB         int `json:"logMb"`
 }
 
+// Scaling says when Harbour changes the number of copies of a project and
+// their limits, and how far it may go.
+type Scaling struct {
+	Enabled       bool `json:"enabled"` // follow the load
+	MinCopies     int  `json:"minCopies"`
+	MaxCopies     int  `json:"maxCopies"`
+	MaxMemoryMB   int  `json:"maxMemoryMb"` // per copy
+	MaxCPUMillis  int  `json:"maxCpuMillis"`
+	CPUPercent    int  `json:"cpuPercent"` // of the limit, before scaling up
+	MemoryPercent int  `json:"memoryPercent"`
+	UpSeconds     int  `json:"upSeconds"` // how long it must be busy
+	DownSeconds   int  `json:"downSeconds"`
+}
+
 type GitHub struct {
 	AppID         string `json:"appId"`
 	Slug          string `json:"slug"`
@@ -107,6 +123,8 @@ func FromConfig(c config.Control) Settings {
 			MaxUploadMB: c.MaxUploadBytes >> 20, MaxSourceMB: 1024, MaxSourceFiles: 50_000, AllowPrivate: []string{},
 		},
 		Limits: Limits{MemoryMB: 512, CPUMillis: 1000, PIDs: 512, HealthTimeout: 60, LogMB: 30},
+		Scaling: Scaling{Enabled: true, MinCopies: 1, MaxCopies: 3, MaxMemoryMB: 1024, MaxCPUMillis: 2000,
+			CPUPercent: 75, MemoryPercent: 85, UpSeconds: 60, DownSeconds: 300},
 	}
 	if c.PublicURL != nil {
 		s.General.PublicURL = c.PublicURL.String()
@@ -210,6 +228,8 @@ func (s *Settings) section(name string) any {
 		return &s.Builds
 	case "limits":
 		return &s.Limits
+	case "scaling":
+		return &s.Scaling
 	case "github":
 		return &s.GitHub
 	}
@@ -278,20 +298,7 @@ func (s *Store) Save(ctx context.Context, userID, section string, raw []byte) er
 	if err := keepSecrets(&empty, &old.Settings); err != nil {
 		return err
 	}
-	switch section {
-	case "general":
-		next.General = empty.General
-	case "login":
-		next.Login = empty.Login
-	case "rollout":
-		next.Rollout = empty.Rollout
-	case "builds":
-		next.Builds = empty.Builds
-	case "limits":
-		next.Limits = empty.Limits
-	case "github":
-		next.GitHub = empty.GitHub
-	}
+	reflect.ValueOf(target).Elem().Set(reflect.ValueOf(fresh).Elem())
 	cur, err := parse(next)
 	if err != nil {
 		return apperr.Invalid("%v", err)

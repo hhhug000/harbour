@@ -67,7 +67,7 @@ func migrate(ctx context.Context) error {
 // resetSettings undoes changes made in the admin panel, for when a mistake
 // there keeps everyone out. Restart Harbour afterwards.
 func resetSettings(ctx context.Context, sections []string) error {
-	known := []string{"general", "login", "rollout", "builds", "limits", "github"}
+	known := []string{"general", "login", "rollout", "builds", "limits", "scaling", "github"}
 	if len(sections) == 0 {
 		return fmt.Errorf("name the sections to reset: %s", strings.Join(known, ", "))
 	}

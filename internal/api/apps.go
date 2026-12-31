@@ -52,6 +52,12 @@ func (h *appHandler) register(r *gin.RouterGroup) {
 	})
 	r.PATCH("/apps/:id/env", h.changeEnv)
 	r.GET("/apps/:id/logs", h.logs)
+	r.GET("/apps/:id/scale", func(c *gin.Context) {
+		if a, ok := h.app(c); ok {
+			v, err := h.Rollout.Scale(c.Request.Context(), a.ID)
+			respond(c, v, err)
+		}
+	})
 	r.GET("/apps/:id/deployments", func(c *gin.Context) {
 		if a, ok := h.app(c); ok {
 			v, err := h.Rollout.List(c.Request.Context(), a.ID)

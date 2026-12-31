@@ -60,6 +60,18 @@ func TestSettings(t *testing.T) {
 		t.Fatalf("after a restart: %v", err)
 	}
 
+	// Every other section is kept as well.
+	v = view()
+	v.Rollout.DrainSeconds, v.Limits.MemoryMB, v.Scaling.MaxCopies = 7, 300, 9
+	save(204, "rollout", v.Rollout)
+	save(204, "limits", v.Limits)
+	save(204, "scaling", v.Scaling)
+	if got := view(); got.Rollout != v.Rollout || got.Limits != v.Limits || got.Scaling != v.Scaling {
+		t.Fatalf("%+v", got)
+	}
+	v.Scaling.MinCopies = 10
+	save(400, "scaling", v.Scaling)
+
 	// Mistakes are refused.
 	bad := v.Rollout
 	bad.Strategy = "yolo"

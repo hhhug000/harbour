@@ -33,7 +33,7 @@ type Node struct {
 func (s *Service) Nodes(ctx context.Context) ([]Node, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT id, name, host(advertise_addr), is_builder, last_seen_at, coalesce(last_seen_at > now() - interval '45 seconds', false),
-		       accepts_apps, (SELECT count(*) FROM app_instances WHERE node_id = nodes.id AND state = 'live')
+		       accepts_apps, (SELECT count(DISTINCT app_id) FROM app_instances WHERE node_id = nodes.id AND state = 'live')
 		FROM nodes ORDER BY position, name`)
 	if err != nil {
 		return nil, err

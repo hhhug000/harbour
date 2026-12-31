@@ -30,33 +30,35 @@ func (e *Engine) credentials(image string) agentapi.Credentials {
 // NextTask claims a ready step for a node. It returns nil when there is none.
 func (e *Engine) NextTask(ctx context.Context, nodeID string) (*agentapi.Task, error) {
 	t := agentapi.Task{NodeID: nodeID}
-	var kind string
+	var kind, deploymentID string
 	err := e.Pool.QueryRow(ctx, `
 		UPDATE deployment_steps s SET state = 'running', attempt = s.attempt + 1, lease_until = now() + $2::interval
 		FROM deployments d
 		WHERE d.id = s.deployment_id AND s.id = (
 		  SELECT id FROM deployment_steps WHERE node_id = $1 AND state = 'ready' ORDER BY started_at FOR UPDATE SKIP LOCKED LIMIT 1)
-		RETURNING s.id, s.attempt, s.kind, d.id, d.app_id`, nodeID, agentapi.LeaseDuration).
-		Scan(&t.StepID, &t.Attempt, &kind, &t.DeploymentID, &t.AppID)
+		RETURNING s.id, s.attempt, s.kind, coalesce(s.slot, 0), d.id, coalesce(d.version_id, d.id), d.app_id`, nodeID, agentapi.LeaseDuration).
+		Scan(&t.StepID, &t.Attempt, &kind, &t.Slot, &deploymentID, &t.DeploymentID, &t.AppID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := e.describe(ctx, &t, kind); err != nil {
+	if err := e.describe(ctx, &t, kind, deploymentID); err != nil {
 		// Without this the step would sit until its lease ran out.
 		return nil, errors.Join(err, e.setState(ctx, t.StepID, "failed", "cannot prepare this step; see the control plane log"))
 	}
 	return &t, nil
 }
 
-func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind string) error {
-	var raw []byte
+// describe fills in what a step of the given deployment asks for. Scaling runs
+// another deployment's version, so t.DeploymentID may differ.
+func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind, deploymentID string) error {
+	var raw, sealed []byte
 	var number int
 	var ref, digest *string
-	if err := e.Pool.QueryRow(ctx, `SELECT config, number, image_ref, image_digest FROM deployments WHERE id = $1`, t.DeploymentID).
-		Scan(&raw, &number, &ref, &digest); err != nil {
+	if err := e.Pool.QueryRow(ctx, `SELECT config, coalesce(number, 0), image_ref, image_digest, env_enc FROM deployments WHERE id = $1`, deploymentID).
+		Scan(&raw, &number, &ref, &digest, &sealed); err != nil {
 		return err
 	}
 	var s frozen
@@ -71,7 +73,7 @@ func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind string) er
 		// Recorded now, in case the registry is changed during the build.
 		b := e.config().Builds
 		repository := b.Registry + "/harbour/" + t.AppID
-		if _, err := e.Pool.Exec(ctx, `UPDATE deployments SET image_ref = $2 WHERE id = $1`, t.DeploymentID, repository); err != nil {
+		if _, err := e.Pool.Exec(ctx, `UPDATE deployments SET image_ref = $2 WHERE id = $1`, deploymentID, repository); err != nil {
 			return err
 		}
 		t.Build = &agentapi.Build{
@@ -82,7 +84,7 @@ func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind string) er
 		if ref == nil || digest == nil {
 			return errors.New("deployment has no image")
 		}
-		env, err := e.Apps.Env(ctx, t.AppID)
+		env, err := e.Apps.OpenEnv(sealed, t.AppID)
 		if err != nil {
 			return err
 		}
@@ -93,15 +95,22 @@ func (e *Engine) describe(ctx context.Context, t *agentapi.Task, kind string) er
 		}
 	case "soak":
 		t.Soak = &agentapi.Soak{HealthPath: s.HealthPath, Seconds: s.SoakSeconds}
-		return e.Pool.QueryRow(ctx, `SELECT container_id, host_port FROM app_instances WHERE deployment_id = $1 AND node_id = $2 AND state = 'live'`,
-			t.DeploymentID, t.NodeID).Scan(&t.Soak.ContainerID, &t.Soak.HostPort)
+		return e.Pool.QueryRow(ctx, `SELECT container_id, host_port FROM app_instances WHERE deployment_id = $1 AND slot = $2 AND state = 'live'`,
+			t.DeploymentID, t.Slot).Scan(&t.Soak.ContainerID, &t.Soak.HostPort)
 	case "retire":
 		t.Retire = &agentapi.Retire{DrainSeconds: e.config().Rollout.DrainSeconds}
-		err := e.Pool.QueryRow(ctx, `SELECT deployment_id FROM app_instances WHERE app_id = $1 AND node_id = $2 AND state = 'live'`,
-			t.AppID, t.NodeID).Scan(&t.Retire.KeepDeploymentID)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		rows, err := e.Pool.Query(ctx, `SELECT container_id FROM app_instances WHERE app_id = $1 AND node_id = $2 AND state = 'live' AND container_id IS NOT NULL`,
+			t.AppID, t.NodeID)
+		if err != nil {
 			return err
 		}
+		if t.Retire.Keep, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			return err
+		}
+	case "resize":
+		t.Resize = &agentapi.Resize{MemoryMB: s.MemoryMB, CPUMillis: s.CPUMillis}
+		return e.Pool.QueryRow(ctx, `SELECT container_id FROM app_instances WHERE app_id = $1 AND slot = $2 AND node_id = $3 AND state = 'live'`,
+			t.AppID, t.Slot, t.NodeID).Scan(&t.Resize.ContainerID)
 	default:
 		return fmt.Errorf("step %q does not run on a server", kind)
 	}
@@ -139,28 +148,41 @@ func (e *Engine) Complete(ctx context.Context, nodeID, stepID string, r agentapi
 		if r.Error != "" {
 			state = "failed"
 		}
-		var kind, deploymentID, appID string
+		var kind, deploymentID, versionID, appID string
+		var slot int
+		var raw []byte
 		err := tx.QueryRow(ctx, `
 			UPDATE deployment_steps s SET state = $4, error = nullif($5, ''), finished_at = now(), lease_until = NULL
 			FROM deployments d
 			WHERE d.id = s.deployment_id AND s.id::text = $1 AND s.node_id = $2 AND s.attempt = $3 AND s.state = 'running'
-			RETURNING s.kind, d.id, d.app_id`, stepID, nodeID, r.Attempt, state, strings.ToValidUTF8(r.Error, "?")).Scan(&kind, &deploymentID, &appID)
+			RETURNING s.kind, coalesce(s.slot, 0), d.id, coalesce(d.version_id, d.id), d.app_id, d.config`, stepID, nodeID, r.Attempt, state, strings.ToValidUTF8(r.Error, "?")).
+			Scan(&kind, &slot, &deploymentID, &versionID, &appID, &raw)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrGone
 		}
 		if err != nil || state == "failed" {
 			return err
 		}
+		var s frozen
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return err
+		}
 		switch kind {
 		case "build":
 			_, err = tx.Exec(ctx, `UPDATE deployments SET image_digest = $2 WHERE id = $1`, deploymentID, r.Digest)
 		case "start":
-			if _, err = tx.Exec(ctx, `DELETE FROM app_instances WHERE deployment_id = $1 AND node_id = $2`, deploymentID, nodeID); err != nil {
+			// An earlier attempt may have left a row; the agent removed its container.
+			if _, err = tx.Exec(ctx, `DELETE FROM app_instances WHERE deployment_id = $1 AND node_id = $2 AND slot = $3 AND state <> 'live'`,
+				versionID, nodeID, slot); err != nil {
 				return err
 			}
 			_, err = tx.Exec(ctx, `
-				INSERT INTO app_instances (app_id, node_id, deployment_id, container_id, host_port, state) VALUES ($1, $2, $3, $4, $5, 'healthy')`,
-				appID, nodeID, deploymentID, r.ContainerID, r.HostPort)
+				INSERT INTO app_instances (app_id, node_id, deployment_id, slot, container_id, host_port, memory_mb, cpu_millis, state)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'healthy')`,
+				appID, nodeID, versionID, slot, r.ContainerID, r.HostPort, s.MemoryMB, s.CPUMillis)
+		case "resize":
+			_, err = tx.Exec(ctx, `UPDATE app_instances SET memory_mb = $3, cpu_millis = $4 WHERE app_id = $1 AND slot = $2 AND state = 'live'`,
+				appID, slot, s.MemoryMB, s.CPUMillis)
 		case "retire":
 			_, err = tx.Exec(ctx, `DELETE FROM app_instances WHERE app_id = $1 AND node_id = $2 AND state <> 'live'`, appID, nodeID)
 		}

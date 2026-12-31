@@ -105,3 +105,48 @@ func TestSettingsMigrationKeepsBehaviour(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
+
+func TestScalingMigrationKeepsRunningApps(t *testing.T) {
+	pool, ctx := dbtest.Pool(t), context.Background()
+	old := fstest.MapFS{}
+	for _, name := range []string{"0001_init.sql", "0002_rollouts.sql", "0003_admin_settings.sql"} {
+		raw, err := migrationFiles.ReadFile("migrations/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old["migrations/"+name] = &fstest.MapFile{Data: raw}
+	}
+	if err := migrate(ctx, pool, old); err != nil {
+		t.Fatal(err)
+	}
+	// An app on three servers, halfway through a rollout.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO users (display_name) VALUES ('ada');
+		INSERT INTO nodes (name, token_hash) VALUES ('a', sha256('a')), ('b', sha256('b')), ('c', sha256('c'));
+		INSERT INTO apps (owner_user_id, name, subdomain, zone, source_type, env_enc) SELECT id, 'x', 'x', 'x', 'zip', 'sealed' FROM users;
+		INSERT INTO deployments (app_id, number, trigger, config, finished_at) SELECT id, 1, 'upload', '{"memoryMb": 512, "cpuMillis": 1000}', now() FROM apps;
+		INSERT INTO deployments (app_id, number, trigger, config) SELECT id, 2, 'upload', '{"memoryMb": 256, "cpuMillis": 500}' FROM apps;
+		INSERT INTO app_instances (app_id, node_id, deployment_id, state)
+		  SELECT d.app_id, n.id, d.id, CASE WHEN n.name = 'a' AND d.number = 1 THEN 'retired' ELSE 'live' END
+		  FROM deployments d, nodes n WHERE (n.name = 'a') OR d.number = 1;
+		INSERT INTO deployment_steps (deployment_id, position, kind, node_id) SELECT d.id, 1, 'promote', n.id FROM deployments d, nodes n WHERE number = 2 AND n.name = 'b'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var slots, sameSlot int
+	var limits string
+	if err := pool.QueryRow(ctx, `
+		SELECT count(DISTINCT slot), (SELECT count(*) FROM deployment_steps s JOIN app_instances i USING (node_id, slot)),
+		       string_agg(memory_mb::text, ',' ORDER BY memory_mb) FROM app_instances WHERE state = 'live'`).Scan(&slots, &sameSlot, &limits); err != nil {
+		t.Fatal(err)
+	}
+	if slots != 3 || sameSlot != 1 || limits != "256,512,512" {
+		t.Fatalf("%d slots, %d matching steps, limits %s", slots, sameSlot, limits)
+	}
+	var env int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM deployments WHERE env_enc IS NOT NULL`).Scan(&env); err != nil || env != 2 {
+		t.Fatalf("%d versions kept their variables, %v", env, err)
+	}
+}

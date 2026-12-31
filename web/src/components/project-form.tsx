@@ -175,8 +175,8 @@ export function ProjectForm({ value, onChange, source, sourcePicker, token, onTo
         <CardHeader title="Scaling" />
         <CardBody>
           <Switch
-            label="Run on multiple servers"
-            hint="Visitors are spread over several copies, and the project survives losing a server. Turn this off if your app keeps data in memory or must only run once."
+            label="Can run on multiple servers"
+            hint="It starts as one copy, and Harbour adds more on other servers when it gets busy. Turn this off if your app keeps data in memory or must only run once: it then gets more CPU and memory instead."
             checked={value.multiServer}
             onCheckedChange={(on) => set("multiServer", on)}
           />

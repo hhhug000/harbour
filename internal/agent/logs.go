@@ -96,7 +96,7 @@ func (a *Agent) streamLogs(parent context.Context, r agentapi.LogRequest) error 
 				if first && r.Since.IsZero() {
 					tail = strconv.Itoa(r.Tail)
 				}
-				wg.Go(func() { a.followContainer(ctx, c.ID, c.Labels[labelDeployment], tail, r.Since, s) })
+				wg.Go(func() { a.followContainer(ctx, c.ID, c.Labels, tail, r.Since, s) })
 			}
 			first = false
 		}
@@ -125,7 +125,8 @@ func (a *Agent) streamLogs(parent context.Context, r agentapi.LogRequest) error 
 	return nil
 }
 
-func (a *Agent) followContainer(ctx context.Context, id, deployment, tail string, since time.Time, s *logStream) {
+func (a *Agent) followContainer(ctx context.Context, id string, labels map[string]string, tail string, since time.Time, s *logStream) {
+	slot, _ := strconv.Atoi(labels[labelSlot])
 	opts := client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Follow: true, Timestamps: true, Tail: tail}
 	if !since.IsZero() {
 		opts.Since = since.Format(time.RFC3339Nano)
@@ -156,7 +157,7 @@ func (a *Agent) followContainer(ctx context.Context, id, deployment, tail string
 				if err != nil || !at.After(since) {
 					continue
 				}
-				s.add(agentapi.AppLogLine{At: at, Stream: stream, DeploymentID: deployment, Line: strings.ToValidUTF8(strings.TrimSuffix(text, "\r"), "?")})
+				s.add(agentapi.AppLogLine{At: at, Stream: stream, DeploymentID: labels[labelDeployment], Slot: slot, Line: strings.ToValidUTF8(strings.TrimSuffix(text, "\r"), "?")})
 			}
 		})
 		return pw

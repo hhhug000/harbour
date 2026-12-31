@@ -13,6 +13,7 @@ interface Line {
   stream: "stdout" | "stderr" | "note"
   server: string
   number: number
+  copy: number
   line: string
 }
 
@@ -38,7 +39,7 @@ function useLogs(id: string) {
       setLines((old) => {
         const next = d.lines.map((l) => ({ ...l, key: key++ }))
         if (d.skipped > 0)
-          next.unshift({ key: key++, at: next[0]?.at ?? new Date().toISOString(), stream: "note", server: "", number: 0, line: `${d.skipped} lines were skipped: the app writes faster than they can be shown` })
+          next.unshift({ key: key++, at: next[0]?.at ?? new Date().toISOString(), stream: "note", server: "", number: 0, copy: 0, line: `${d.skipped} lines were skipped: the app writes faster than they can be shown` })
         // Servers report independently, so put neighbours in order.
         return [...old, ...next].sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.key - b.key).slice(-keep)
       }),
@@ -57,6 +58,7 @@ export function LogsPage() {
   const [stream, setStream] = useState("")
   const [follow, setFollow] = useState(true)
   const names = useMemo(() => [...new Set(lines.map((l) => l.server))].filter(Boolean).sort(), [lines])
+  const copies = useMemo(() => lines.some((l) => l.copy > 1), [lines])
   const shown = useMemo(() => {
     const text = search.toLowerCase()
     return lines.filter((l) => l.stream === "note" || ((!server || l.server === server) && (!stream || l.stream === stream) && l.line.toLowerCase().includes(text)))
@@ -119,8 +121,9 @@ export function LogsPage() {
                 {time.format(new Date(l.at))}
               </time>
               {l.stream !== "note" && (
-                <span className="hidden w-28 shrink-0 truncate text-muted-foreground sm:block">
+                <span className={cn("hidden shrink-0 truncate text-muted-foreground sm:block", copies ? "w-44" : "w-28")}>
                   {names.length > 1 && `${l.server} `}#{l.number}
+                  {copies && ` copy ${l.copy}`}
                 </span>
               )}
               <span className="min-w-0 break-words whitespace-pre-wrap">{l.line || " "}</span>

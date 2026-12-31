@@ -5,8 +5,10 @@ Proxy Host in Nginx Proxy Manager (NPM).
 
 - Deploy from a linked GitHub account, any git URL, or a ZIP file. A source
   without a Dockerfile but with an `index.html` is served as a static site.
-- Roll out server by server, or to a canary first. A new version gets traffic
-  only once it is healthy; on failure Harbour stops or rolls every server back.
+- Each project starts as one copy. Harbour adds copies and raises limits while
+  it is busy, undoes that when it is quiet, and moves copies off a dead server.
+- Roll out copy by copy, or to a canary first. A new version gets traffic only
+  once it is healthy; on failure Harbour stops or rolls every copy back.
 - Follow each project's output live, from every server it runs on.
 - Sign in with any OpenID Connect or OAuth 2.0 provider.
 - Change settings in the admin panel. They apply at once.
@@ -64,7 +66,8 @@ back. A few values have to stay in the stack, such as the master key, the
 database password and the tokens; **Admin, Set in the stack** lists them.
 
 If a saved setting locks you out, delete it and restart the control plane.
-Pages are `general`, `login`, `rollout`, `builds`, `limits` and `github`:
+Pages are `general`, `login`, `rollout`, `builds`, `limits`, `scaling` and
+`github`:
 
 ```sh
 docker exec <harbour-control container> harbour reset-settings login
@@ -73,6 +76,24 @@ docker exec <harbour-control container> harbour reset-settings login
 A project's owner chooses only whether it may run on multiple servers.
 Administrators decide which servers run projects, and can pin a project to
 certain servers or give it its own limits under **Admin, Project overrides**.
+
+## Scaling
+
+Agents report what every copy uses. When a project has been busy for a minute
+(**Admin, Scaling** has all the numbers), Harbour makes one change at a time:
+
+- Short of CPU: another copy, on a server without one if any has room, or else
+  on the same server. At the most copies, a higher CPU limit.
+- Short of memory: a higher memory limit, then another copy.
+- Its owner allows only one server: always one copy, with higher limits.
+
+With a single copy, a project is down from the moment its server fails until
+the copy has started elsewhere, about two minutes by default. Set **Fewest
+copies** to 2, for everything or for one project, to avoid that.
+
+Control plane and agents must run the same version of Harbour.
+
+## Project logs
 
 Project logs are read from the running containers and are not stored by
 Harbour, so they go when a version is replaced.

@@ -22,6 +22,7 @@ func (h *machineHandler) register(r *gin.Engine) {
 	r.GET("/router/v1/routes", h.routes)
 	a := r.Group("/agent/v1", h.requireNode)
 	a.POST("/poll", h.poll)
+	a.POST("/usage", h.usage)
 	a.POST("/logs", h.waitLogs)
 	a.POST("/logs/:id", h.pushLogs)
 	a.POST("/steps/:id/progress", h.progress)
@@ -92,6 +93,14 @@ func (h *machineHandler) poll(c *gin.Context) {
 		}
 	}
 	c.Status(http.StatusNoContent)
+}
+
+func (h *machineHandler) usage(c *gin.Context) {
+	var r agentapi.UsageReport
+	if bind(c, &r) {
+		node := c.GetString("node")
+		respond(c, agentapi.UsageReply{NodeID: node}, h.Rollout.Record(c.Request.Context(), node, r))
+	}
 }
 
 func (h *machineHandler) progress(c *gin.Context) {

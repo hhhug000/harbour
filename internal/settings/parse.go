@@ -98,7 +98,7 @@ func parse(in Settings) (*Current, error) {
 	if c.AllowPrivate, err = config.ParsePrefixes(b.AllowPrivate); err != nil {
 		return nil, fmt.Errorf("private git servers: %w", err)
 	}
-	m := &c.Limits
+	m, z := &c.Limits, &c.Scaling
 	if err := errors.Join(
 		between("session length in days", l.SessionDays, 1, 365),
 		between("idle sign-out in days", l.IdleDays, 1, 365),
@@ -117,8 +117,20 @@ func parse(in Settings) (*Current, error) {
 		between("processes", m.PIDs, 16, 1<<20),
 		between("health timeout", m.HealthTimeout, 1, 1800),
 		between("log size", m.LogMB, 3, 10_240),
+		between("fewest copies", z.MinCopies, 1, 100),
+		between("most copies", z.MaxCopies, 1, 100),
+		between("highest memory limit", z.MaxMemoryMB, 16, 1<<20),
+		between("highest CPU limit", z.MaxCPUMillis, 10, 256_000),
+		between("CPU percentage", z.CPUPercent, 10, 100),
+		between("memory percentage", z.MemoryPercent, 10, 100),
+		between("time before scaling up", z.UpSeconds, 15, 3600),
+		between("time before scaling down", z.DownSeconds, 15, 3600),
 	); err != nil {
 		return nil, err
+	}
+
+	if z.MinCopies > z.MaxCopies {
+		return nil, errors.New("the fewest copies cannot be more than the most copies")
 	}
 
 	if c.GitHub != (GitHub{}) {

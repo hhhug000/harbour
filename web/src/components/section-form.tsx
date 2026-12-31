@@ -41,6 +41,17 @@ export interface AllSettings {
     allowPrivate: string[]
   }
   limits: { memoryMb: number; cpuMillis: number; pids: number; healthTimeout: number; logMb: number }
+  scaling: {
+    enabled: boolean
+    minCopies: number
+    maxCopies: number
+    maxMemoryMb: number
+    maxCpuMillis: number
+    cpuPercent: number
+    memoryPercent: number
+    upSeconds: number
+    downSeconds: number
+  }
   github: { appId: string; slug: string; clientId: string; clientSecret: string; webhookSecret: string; privateKey: string }
   saved: string[]
 }

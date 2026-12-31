@@ -79,6 +79,7 @@ func setup(t *testing.T) *world {
 		s.Builds.Registry, s.Builds.AllowPrivate = registry, []string{"127.0.0.0/8"}
 		s.Rollout.DrainSeconds, s.Rollout.OfflineSeconds = 1, 4
 		s.Limits.MemoryMB, s.Limits.CPUMillis, s.Limits.HealthTimeout = 64, 500, 20
+		s.Scaling.Enabled, s.Scaling.MinCopies = false, 3 // one per server
 	})
 	w.store = store
 	appsSvc := &apps.Service{Pool: w.pool, Sealer: sealer, Config: store}
@@ -418,7 +419,7 @@ func TestRolloutLifecycle(t *testing.T) {
 	w.serves(app, "v1", "v1", "v1")
 
 	// An administrator pins it to one server, which removes it from the others.
-	w.call("PUT", "/api/apps/"+app+"/overrides", map[string]any{"nodeIds": []string{w.nodes[2].ID}}, nil)
+	w.call("PUT", "/api/apps/"+app+"/overrides", map[string]any{"nodeIds": []string{w.nodes[2].ID}, "minCopies": 1, "maxCopies": 1}, nil)
 	stop = w.load(host)
 	w.waitFor(w.upload(app, page("v3")), "succeeded")
 	stop()
@@ -463,18 +464,22 @@ func TestFailures(t *testing.T) {
 	stop()
 	w.serves(app, "v2", "v2", "v2")
 
-	// The same with abort leaves server 1 on the new version. Pinned servers
-	// are needed, however long they have been offline.
-	pins := []string{w.nodes[0].ID, w.nodes[1].ID, w.nodes[2].ID}
-	w.call("PUT", "/api/apps/"+app+"/overrides", map[string]any{"healthTimeout": 5, "failurePolicy": "abort", "nodeIds": pins}, nil)
+	// It still counts as online for a moment, and is where a copy runs.
+	seen := func(ago string) {
+		if _, err := w.pool.Exec(context.Background(), `UPDATE nodes SET last_seen_at = now() - $2::interval WHERE id = $1`, w.nodes[1].ID, ago); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen("0")
+
+	// The same with abort leaves server 1 on the new version.
+	w.call("PUT", "/api/apps/"+app+"/overrides", map[string]any{"healthTimeout": 5, "failurePolicy": "abort"}, nil)
 	w.waitFor(w.upload(app, page("v4")), "failed")
 	w.serves(app, "v4", "v2", "v2")
 
-	// Without pins, a server that has been away for a while is left out.
+	// A server that has been away for a while is left out.
 	w.call("PUT", "/api/apps/"+app+"/overrides", map[string]any{}, nil)
-	if _, err := w.pool.Exec(context.Background(), `UPDATE nodes SET last_seen_at = now() - interval '1 minute' WHERE id = $1`, w.nodes[1].ID); err != nil {
-		t.Fatal(err)
-	}
+	seen("1 minute")
 	var again struct{ ID string }
 	w.call("POST", "/api/deployments/"+first+"/redeploy", nil, &again)
 	w.waitFor(again.ID, "succeeded")
@@ -736,4 +741,127 @@ func TestSingleServerAndLogs(t *testing.T) {
 		}
 		return has(lines, home+" #2 stdout later") && strings.Count(strings.Join(lines, "\n"), "#2 stdout end") == 1
 	})
+}
+
+// scaled waits until an app has the given copies, as "server memory cpu".
+func (w *world) scaled(app string, ok func(s rollout.Scale) bool) rollout.Scale {
+	w.t.Helper()
+	var s rollout.Scale
+	for deadline := time.Now().Add(80 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		w.call("GET", "/api/apps/"+app+"/scale", nil, &s)
+		if len(s.Events) > 0 && s.Events[0].Status == "succeeded" && ok(s) {
+			return s
+		}
+	}
+	w.t.Fatalf("the app never got to the wanted size: %+v", s)
+	return s
+}
+
+func TestScaling(t *testing.T) {
+	t.Parallel()
+	w := setup(t)
+	w.call("PUT", "/api/settings/scaling", map[string]any{"enabled": true, "minCopies": 1, "maxCopies": 2, "maxMemoryMb": 128, "maxCpuMillis": 1000,
+		"cpuPercent": 50, "memoryPercent": 80, "upSeconds": 15, "downSeconds": 15}, nil)
+	app := w.create(w.settings("busy"))
+	w.call("PATCH", "/api/apps/"+app+"/env", map[string]any{"set": map[string]string{"GREETING": "first"}}, nil)
+	first := w.upload(app, site(map[string]string{"Dockerfile": "FROM nginx:alpine\nCMD [\"sh\", \"-c\", \"printf \\\"$GREETING\\\" > /usr/share/nginx/html/index.html; exec nginx -g 'daemon off;'\"]"}))
+	w.waitFor(first, "succeeded")
+	w.serves(app, "first") // one copy, although there are three servers
+	// A changed variable waits for the next deployment, also in new copies.
+	w.call("PATCH", "/api/apps/"+app+"/env", map[string]any{"set": map[string]string{"GREETING": "second"}}, nil)
+
+	container := func(slot int) string {
+		out, _ := exec.Command("docker", "ps", "-q", "--filter", "label=harbour.app="+app, "--filter", fmt.Sprintf("label=harbour.slot=%d", slot)).Output()
+		return strings.TrimSpace(string(out))
+	}
+	inside := func(script string) {
+		t.Helper()
+		if out, err := exec.Command("docker", "exec", container(0), "sh", "-c", script).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %s", script, out)
+		}
+	}
+	stop := w.load("busy.apps.test")
+
+	// Short of CPU: a second copy on another server, then higher limits.
+	inside("touch /tmp/burn; (while [ -e /tmp/burn ]; do :; done) >/dev/null 2>&1 &")
+	s := w.scaled(app, func(s rollout.Scale) bool { return len(s.Copies) == 2 })
+	if s.Copies[0].Server == s.Copies[1].Server {
+		t.Errorf("both copies run on %s while others are free", s.Copies[0].Server)
+	}
+	w.serves(app, "first", "first")
+	w.scaled(app, func(s rollout.Scale) bool { return s.Copies[0].CPUMillis == 1000 && s.Copies[1].CPUMillis == 1000 })
+	if out, _ := exec.Command("docker", "inspect", "-f", "{{.HostConfig.NanoCpus}}", container(0)).Output(); strings.TrimSpace(string(out)) != "1000000000" {
+		t.Errorf("the container has %s", out)
+	}
+
+	// Quiet again: back to where it started.
+	inside("rm /tmp/burn")
+	w.scaled(app, func(s rollout.Scale) bool { return len(s.Copies) == 1 && s.Copies[0].CPUMillis == 500 })
+	w.serves(app, "first")
+
+	// Short of memory: a higher limit, not another copy.
+	inside("dd if=/dev/zero of=/dev/shm/fill bs=1M count=42")
+	s = w.scaled(app, func(s rollout.Scale) bool { return s.Copies[0].MemoryMB == 128 })
+	if len(s.Copies) != 1 {
+		t.Errorf("%d copies", len(s.Copies))
+	}
+
+	// The next version keeps the size and gets the new variable.
+	var again struct{ ID string }
+	w.call("POST", "/api/deployments/"+first+"/redeploy", nil, &again)
+	w.waitFor(again.ID, "succeeded")
+	w.serves(app, "second")
+	w.call("GET", "/api/apps/"+app+"/scale", nil, &s)
+	if s.Copies[0].MemoryMB != 128 {
+		t.Errorf("the new version starts with %d MB", s.Copies[0].MemoryMB)
+	}
+	stop()
+
+	// Its server disappears: the copy moves, and the old one is removed when
+	// the server is back.
+	home := s.Copies[0].Server
+	i := slices.IndexFunc(w.nodes, func(n apps.Node) bool { return n.Name == home })
+	w.stopAgent(i)
+	if _, err := w.pool.Exec(context.Background(), `UPDATE nodes SET last_seen_at = now() - interval '1 minute' WHERE name = $1`, home); err != nil {
+		t.Fatal(err)
+	}
+	w.scaled(app, func(s rollout.Scale) bool { return len(s.Copies) == 1 && s.Copies[0].Server != home })
+	w.startAgent(i)
+	time.Sleep(time.Second)
+	w.call("POST", "/api/deployments/"+first+"/redeploy", nil, &again)
+	w.waitFor(again.ID, "succeeded")
+	w.serves(app, "second")
+	var list []rollout.Deployment
+	w.call("GET", "/api/apps/"+app+"/deployments", nil, &list)
+	if len(list) != 3 {
+		t.Errorf("%d deployments are listed; scaling should not be among them", len(list))
+	}
+}
+
+func TestScalingOnOneServer(t *testing.T) {
+	t.Parallel()
+	w := setup(t)
+	w.call("PUT", "/api/settings/scaling", map[string]any{"enabled": true, "minCopies": 1, "maxCopies": 2, "maxMemoryMb": 64, "maxCpuMillis": 1000,
+		"cpuPercent": 50, "memoryPercent": 80, "upSeconds": 15, "downSeconds": 3600}, nil)
+	burning := site(map[string]string{"Dockerfile": "FROM nginx:alpine\nCMD [\"sh\", \"-c\", \"(while :; do :; done) & exec nginx -g 'daemon off;'\"]"})
+	split, alone := w.settings("split"), w.settings("alone")
+	alone["multiServer"] = false
+	ids := []string{w.create(split), w.create(alone)}
+	for _, id := range ids {
+		w.call("PUT", "/api/apps/"+id+"/overrides", map[string]any{"nodeIds": []string{w.nodes[1].ID}}, nil)
+	}
+	one, two := w.upload(ids[0], burning), w.upload(ids[1], burning)
+	w.waitFor(one, "succeeded")
+	w.waitFor(two, "succeeded")
+
+	// No other server may be used: the second copy shares it.
+	s := w.scaled(ids[0], func(s rollout.Scale) bool { return len(s.Copies) == 2 })
+	if s.Copies[0].Server != "server-2" || s.Copies[1].Server != "server-2" {
+		t.Errorf("copies run on %s and %s", s.Copies[0].Server, s.Copies[1].Server)
+	}
+	// An app that must run only once gets higher limits instead.
+	s = w.scaled(ids[1], func(s rollout.Scale) bool { return s.Copies[0].CPUMillis == 1000 })
+	if len(s.Copies) != 1 || s.MaxCopies != 1 {
+		t.Errorf("%d of %d copies", len(s.Copies), s.MaxCopies)
+	}
 }

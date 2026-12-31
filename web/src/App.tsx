@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { api, ApiError, type User } from "@/lib/api"
 import { Account } from "@/pages/account"
 import { Names, People, ProjectOverrides, Servers } from "@/pages/admin"
-import { Builds, General, GitHubApp, Limits, Rollouts, SignInSettings, StackSettings } from "@/pages/configure"
+import { Builds, General, GitHubApp, Limits, Rollouts, ScalingSettings, SignInSettings, StackSettings } from "@/pages/configure"
 import { DeploymentPage } from "@/pages/deployment"
 import { LogsPage } from "@/pages/logs"
 import { NewProject } from "@/pages/new-project"
@@ -75,6 +75,7 @@ export function App() {
             <Route path="rollouts" element={<Rollouts />} />
             <Route path="builds" element={<Builds />} />
             <Route path="limits" element={<Limits />} />
+            <Route path="scaling" element={<ScalingSettings />} />
             <Route path="github" element={<GitHubApp />} />
             <Route path="stack" element={<StackSettings />} />
           </Route>
