@@ -7,6 +7,7 @@ Proxy Host in Nginx Proxy Manager (NPM).
   needed: Harbour recognises JavaScript, Python, Go and static projects.
 - Each project starts as one copy. Harbour adds copies and raises limits while
   it is busy, undoes that when it is quiet, and moves copies off a dead server.
+- Or go to a folder and run `harbour deploy`, with [the harbour command](docs/cli.md).
 - Roll out copy by copy, or to a canary first. A new version gets traffic only
   once it is healthy; on failure Harbour stops or rolls every copy back.
 - Follow each project's output live, from every server it runs on.
@@ -172,6 +173,7 @@ downloads it once, about 240 MB. Turn pictures off under **Admin, General**.
 scripts/test.sh          # everything, including real builds and rollouts
 scripts/test.sh quick    # without the end-to-end tests
 make images VERSION=dev
+go run ./cmd/harbour-cli help   # the harbour command
 ```
 
 Dashboard: `cd web && npm ci && npm run dev`, with the control plane on port 8080.

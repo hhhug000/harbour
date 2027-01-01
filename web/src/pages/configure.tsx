@@ -119,6 +119,13 @@ export function SignInSettings() {
               <div className="grid gap-5 sm:grid-cols-2">
                 <NumberField label="Stay signed in for" unit="days" value={v.sessionDays} onChange={(sessionDays) => set({ sessionDays })} hint="Applies to new sign-ins." />
                 <NumberField label="Sign out after inactivity" unit="days" value={v.idleDays} onChange={(idleDays) => set({ idleDays })} />
+                <NumberField
+                  label="Keep the harbour command signed in for"
+                  unit="days"
+                  value={v.cliDays}
+                  onChange={(cliDays) => set({ cliDays })}
+                  hint="Counted from the last time it was used."
+                />
               </div>
             </CardBody>
           </Card>

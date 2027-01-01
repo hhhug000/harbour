@@ -17,6 +17,7 @@ type User struct {
 	Email     *string `json:"email"`
 	IsAdmin   bool    `json:"isAdmin"`
 	SessionID string  `json:"-"`
+	CLI       bool    `json:"-"` // signed in with the harbour command
 }
 
 type LinkedIdentity struct {
@@ -33,6 +34,7 @@ type Session struct {
 	CreatedAt  time.Time `json:"createdAt"`
 	LastSeenAt time.Time `json:"lastSeenAt"`
 	Current    bool      `json:"current"`
+	CLI        bool      `json:"cli"` // the harbour command; userAgent is its computer's name
 }
 
 func nullable(s string) *string {
@@ -149,6 +151,10 @@ func hashToken(token string) []byte {
 
 // StartSession returns the token for the cookie; only its hash is stored.
 func (s *Service) StartSession(ctx context.Context, userID, userAgent, ip string) (string, error) {
+	return s.startSession(ctx, userID, userAgent, ip, false)
+}
+
+func (s *Service) startSession(ctx context.Context, userID, userAgent, ip string, cli bool) (string, error) {
 	var addr *netip.Addr
 	if a, err := netip.ParseAddr(ip); err == nil {
 		addr = &a
@@ -156,41 +162,58 @@ func (s *Service) StartSession(ctx context.Context, userID, userAgent, ip string
 	if len(userAgent) > 300 {
 		userAgent = userAgent[:300]
 	}
-	token := randomToken()
+	token, lifetime := randomToken(), s.settings.Get().SessionLifetime()
+	if cli {
+		lifetime = s.settings.Get().CLIIdle()
+	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO sessions (user_id, token_hash, user_agent, ip, expires_at) VALUES ($1, $2, $3, $4, $5)`,
-		userID, hashToken(token), nullable(userAgent), addr, time.Now().Add(s.settings.Get().SessionLifetime()))
+		INSERT INTO sessions (user_id, token_hash, user_agent, ip, expires_at, cli) VALUES ($1, $2, $3, $4, $5, $6)`,
+		userID, hashToken(token), nullable(userAgent), addr, time.Now().Add(lifetime), cli)
 	return token, err
 }
 
-// Authenticate returns the user a session token belongs to, or ErrNoSession.
+// Authenticate returns the user a browser's token belongs to, or ErrNoSession.
 func (s *Service) Authenticate(ctx context.Context, token string) (User, error) {
+	return s.authenticate(ctx, token, false)
+}
+
+// AuthenticateCLI does the same for a token of the harbour command.
+func (s *Service) AuthenticateCLI(ctx context.Context, token string) (User, error) {
+	return s.authenticate(ctx, token, true)
+}
+
+func (s *Service) authenticate(ctx context.Context, token string, cli bool) (User, error) {
 	if token == "" {
 		return User{}, ErrNoSession
 	}
-	var u User
+	u := User{CLI: cli}
+	idle := s.settings.Get().SessionIdle()
+	if cli {
+		idle = s.settings.Get().CLIIdle()
+	}
 	var stale bool
 	err := s.pool.QueryRow(ctx, `
 		SELECT u.id, u.display_name, u.email, u.is_admin, s.id, s.last_seen_at < now() - interval '5 minutes'
 		FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
-		  AND s.last_seen_at > $2 AND u.disabled_at IS NULL`,
-		hashToken(token), time.Now().Add(-s.settings.Get().SessionIdle())).
+		  AND s.last_seen_at > $2 AND u.disabled_at IS NULL AND s.cli = $3`,
+		hashToken(token), time.Now().Add(-idle), cli).
 		Scan(&u.ID, &u.Name, &u.Email, &u.IsAdmin, &u.SessionID, &stale)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, ErrNoSession
 	}
 	if err == nil && stale {
-		_, err = s.pool.Exec(ctx, `UPDATE sessions SET last_seen_at = now() WHERE id = $1`, u.SessionID)
+		_, err = s.pool.Exec(ctx, `
+			UPDATE sessions SET last_seen_at = now(), expires_at = CASE WHEN cli THEN $2 ELSE expires_at END WHERE id = $1`, u.SessionID, time.Now().Add(idle))
 	}
 	return u, err
 }
 
 func (s *Service) Sessions(ctx context.Context, u User) ([]Session, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, user_agent, host(ip), created_at, last_seen_at, id = $2
+		SELECT id, user_agent, host(ip), created_at, last_seen_at, id = $2, cli
 		FROM sessions
-		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now() AND last_seen_at > $3
+		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now() AND (cli OR last_seen_at > $3)
 		ORDER BY last_seen_at DESC`, u.ID, u.SessionID, time.Now().Add(-s.settings.Get().SessionIdle()))
 	if err != nil {
 		return nil, err

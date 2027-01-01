@@ -1,11 +1,13 @@
 import { useQuery } from "@tanstack/react-query"
-import { Navigate, Route, Routes, useSearchParams } from "react-router"
+import { useEffect } from "react"
+import { Navigate, Route, Routes, useLocation, useSearchParams } from "react-router"
 
 import { Empty, ErrorText } from "@/components/common"
 import { Shell } from "@/components/shell"
 import { Button } from "@/components/ui/button"
 import { api, ApiError, type User } from "@/lib/api"
 import { Account } from "@/pages/account"
+import { ApproveCommand, keepCommandRequest, savedCommandRequest } from "@/pages/command"
 import { Names, People, ProjectOverrides, Servers } from "@/pages/admin"
 import { Builds, General, GitHubApp, Limits, Rollouts, ScalingSettings, SignInSettings, StackSettings } from "@/pages/configure"
 import { DeploymentPage } from "@/pages/deployment"
@@ -33,9 +35,15 @@ function Problem() {
 
 export function App() {
   const me = useQuery({ queryKey: ["me"], queryFn: () => api<User>("GET", "/me"), retry: false, staleTime: 60_000 })
+  const { pathname, search } = useLocation()
+  const signedOut = me.isError && me.error instanceof ApiError && me.error.status === 401
+  useEffect(() => {
+    // Signing in leaves this page and comes back to the front page.
+    if (signedOut && pathname === "/cli") keepCommandRequest(search)
+  }, [signedOut, pathname, search])
   if (me.isPending) return null
   if (me.isError) {
-    if (me.error instanceof ApiError && me.error.status === 401)
+    if (signedOut)
       return (
         <SignIn>
           <Problem />
@@ -50,6 +58,8 @@ export function App() {
       </main>
     )
   }
+  const waiting = pathname === "/cli" ? null : savedCommandRequest()
+  if (waiting) return <Navigate to={`/cli${waiting}`} replace />
   return (
     <Shell me={me.data}>
       <Problem />
@@ -62,6 +72,7 @@ export function App() {
         <Route path="/projects/:id/logs" element={<LogsPage />} />
         <Route path="/projects/:id/variables" element={<Variables />} />
         <Route path="/projects/:id/settings" element={<ProjectSettings />} />
+        <Route path="/cli" element={<ApproveCommand me={me.data} />} />
         <Route path="/account" element={<Account />} />
         {me.data.isAdmin && (
           <Route path="/admin">

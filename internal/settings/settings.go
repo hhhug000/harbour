@@ -55,6 +55,7 @@ type Login struct {
 	OpenSignup  bool              `json:"openSignup"`
 	SessionDays int               `json:"sessionDays"`
 	IdleDays    int               `json:"idleDays"`
+	CLIDays     int               `json:"cliDays"` // the harbour command, without using it
 	Providers   []config.Provider `json:"providers"`
 }
 
@@ -118,7 +119,7 @@ type GitHub struct {
 func FromConfig(c config.Control) Settings {
 	s := Settings{
 		General: General{AppsDomain: c.AppsDomain, TrustedProxies: []string{}, Routes: []Route{}, Screenshots: true},
-		Login:   Login{OpenSignup: c.OpenSignup, SessionDays: 30, IdleDays: 7, Providers: c.Providers},
+		Login:   Login{OpenSignup: c.OpenSignup, SessionDays: 30, IdleDays: 7, CLIDays: 90, Providers: c.Providers},
 		Rollout: Rollout{Strategy: "sequential", SoakSeconds: 300, FailurePolicy: "rollback", DrainSeconds: 10, OfflineSeconds: 90},
 		Builds: Builds{
 			Registry: c.Registry.Prefix, RegistryUsername: c.Registry.Username, RegistryPassword: c.Registry.Password,
@@ -448,4 +449,9 @@ func (c *Current) SessionLifetime() time.Duration {
 }
 func (c *Current) SessionIdle() time.Duration {
 	return time.Duration(c.Login.IdleDays) * 24 * time.Hour
+}
+
+// CLIIdle is how long the harbour command stays signed in without being used.
+func (c *Current) CLIIdle() time.Duration {
+	return time.Duration(c.Login.CLIDays) * 24 * time.Hour
 }

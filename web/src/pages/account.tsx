@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
+import { useState } from "react"
 import { Navigate, useLocation } from "react-router"
 
 import { ErrorText, list, PageTitle, useAction } from "@/components/common"
@@ -21,6 +22,7 @@ interface Session {
   ip: string | null
   lastSeenAt: string
   current: boolean
+  cli: boolean
 }
 const visit = ({ url }: { url: string }) => window.location.assign(url)
 
@@ -79,6 +81,8 @@ function AccountPage() {
         </CardBody>
       </Card>
 
+      <CommandLine />
+
       <Card>
         <CardHeader
           title="Ways to sign in"
@@ -113,12 +117,12 @@ function AccountPage() {
       </Card>
 
       <Card>
-        <CardHeader title="Signed-in browsers" />
+        <CardHeader title="Where you are signed in" />
         <ul className={`mt-5 ${list}`}>
           {sessions.data?.map((s) => (
             <li key={s.id}>
               <span className="min-w-0 flex-1 basis-60 truncate" title={s.userAgent ?? undefined}>
-                {browserName(s.userAgent)}
+                {s.cli ? `Harbour command${s.userAgent ? ` on ${s.userAgent}` : ""}` : browserName(s.userAgent)}
               </span>
               <span className="text-muted-foreground">
                 {s.ip} · {when(s.lastSeenAt)}
@@ -137,6 +141,61 @@ function AccountPage() {
           <ErrorText error={sessions.error ?? revoke.error} />
         </div>
       </Card>
+    </div>
+  )
+}
+
+const downloads = [
+  ["Windows", "harbour-windows-amd64.exe"],
+  ["Windows on ARM", "harbour-windows-arm64.exe"],
+]
+
+function CommandLine() {
+  return (
+    <Card>
+      <CardHeader title="Command line" description="Deploy the folder you are in from a terminal, without git or a ZIP file." />
+      <CardBody>
+        <Command label="Install it on Linux or macOS">{`curl -fsSL ${window.location.origin}/cli/install.sh | sh`}</Command>
+        <Command label="Sign in">{`harbour login ${window.location.origin}`}</Command>
+        <Command label="Deploy, from your project's folder">harbour deploy</Command>
+        <p className="text-sm text-muted-foreground">
+          On Windows, download{" "}
+          {downloads.map(([name, file], i) => (
+            <span key={file}>
+              {i > 0 && " or "}
+              <a className="text-link hover:underline" href={`/cli/download/${file}`}>
+                {name}
+              </a>
+            </span>
+          ))}
+          , rename it to harbour.exe and put it in a folder on your PATH.
+        </p>
+      </CardBody>
+    </Card>
+  )
+}
+
+function Command({ label, children }: { label: string; children: string }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <div className="space-y-2">
+      <p className="text-sm font-medium">{label}</p>
+      <div className="flex items-center gap-2 rounded-md border bg-tint py-1 pr-1 pl-3">
+        <code className="min-w-0 flex-1 overflow-x-auto py-1 font-mono text-[13px] whitespace-nowrap">{children}</code>
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-label={`Copy: ${label}`}
+          onClick={() =>
+            navigator.clipboard.writeText(children).then(() => {
+              setCopied(true)
+              setTimeout(() => setCopied(false), 2000)
+            })
+          }
+        >
+          {copied ? "Copied" : "Copy"}
+        </Button>
+      </div>
     </div>
   )
 }

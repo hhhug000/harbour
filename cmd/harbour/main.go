@@ -133,7 +133,7 @@ func serve(ctx context.Context) error {
 	}
 	handler, err := api.New(api.Deps{
 		DB: pool, Settings: store, Auth: authSvc, Apps: appsSvc, Rollout: engine, GitHub: gh, Logs: applogs.NewHub(),
-		RouterToken: cfg.RouterToken, Dist: web.Dist(),
+		RouterToken: cfg.RouterToken, Dist: web.Dist(), CLIDir: cfg.CLIDir,
 	})
 	if err != nil {
 		return err

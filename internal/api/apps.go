@@ -177,14 +177,11 @@ func (h *appHandler) changeEnv(c *gin.Context) {
 	}
 }
 
-// upload takes the ZIP as the request body, checks it and queues it.
+// upload takes the ZIP as the request body, checks it and queues it. A project
+// with a repository can be deployed this way too; its next push replaces it.
 func (h *appHandler) upload(c *gin.Context) {
 	a, ok := h.app(c)
 	if !ok {
-		return
-	}
-	if a.SourceType != "zip" {
-		fail(c, apperr.Conflict("this app is not deployed from ZIP files"))
 		return
 	}
 	ctx := c.Request.Context()

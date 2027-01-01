@@ -432,6 +432,91 @@ func TestRegistryCleanup(t *testing.T) {
 	}
 }
 
+// The harbour command signs in through the dashboard and deploys a folder.
+func TestCommand(t *testing.T) {
+	t.Parallel()
+	w := setup(t, func(s *settings.Settings) { s.Scaling.MinCopies = 1 })
+	command := filepath.Join(t.TempDir(), "harbour")
+	if out, err := exec.Command("go", "build", "-o", command, "../../cmd/harbour-cli").CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	home, dir := t.TempDir(), filepath.Join(t.TempDir(), "My Site")
+	files := map[string]string{"index.html": "from my folder", ".env": "SECRET=1", "node_modules/x": "x"}
+	for name, body := range files {
+		os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prepare := func(args ...string) *exec.Cmd {
+		cmd := exec.Command(command, args...)
+		cmd.Dir = dir
+		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")} // no display, so no browser opens
+		return cmd
+	}
+	run := func(wantCode int, args ...string) string {
+		t.Helper()
+		cmd := prepare(args...)
+		out, _ := cmd.CombinedOutput()
+		if code := cmd.ProcessState.ExitCode(); code != wantCode {
+			t.Fatalf("harbour %v ended with %d, want %d:\n%s", args, code, wantCode, out)
+		}
+		return string(out)
+	}
+	has := func(out string, want ...string) {
+		t.Helper()
+		for _, part := range want {
+			if !strings.Contains(out, part) {
+				t.Fatalf("%q is missing in:\n%s", part, out)
+			}
+		}
+	}
+
+	has(run(1, "deploy", "--name", "x"), "not signed in")
+	login := prepare("login", w.control.URL)
+	stderr, err := login.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := login.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lines := bufio.NewScanner(stderr)
+	for lines.Scan() {
+		page, err := url.Parse(strings.TrimSpace(lines.Text()))
+		if err == nil && page.Path == "/cli" {
+			w.call("POST", "/api/cli/approve", map[string]string{"request": page.Query().Get("request"), "name": page.Query().Get("name")}, nil)
+		}
+	}
+	if err := login.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	has(run(0, "whoami"), " at "+w.control.URL)
+
+	has(run(1, "deploy"), "--name") // nobody is there to ask
+	out := run(0, "deploy", "--name", "My Site")
+	has(out, "Left out .env", "Uploading 1 files", "Detected Static site", "Live at ")
+	var list []apps.App
+	w.call("GET", "/api/apps", nil, &list)
+	if len(list) != 1 || list[0].Name != "My Site" || list[0].Subdomain != "my-site" {
+		t.Fatalf("%+v", list)
+	}
+	w.serves(list[0].ID, "from my folder")
+	has(run(0, "projects"), "My Site", "succeeded")
+
+	// A project with a repository takes the folder's files just the same.
+	s := w.settings("repo")
+	s["sourceType"], s["gitUrl"], s["dockerfilePath"] = "git", "https://git.invalid/x.git", ""
+	repo := w.create(s)
+	has(run(1, "link", "nothing"), "no project called")
+	run(0, "link", "repo")
+	has(run(0, "deploy"), "deploys from its repository", "Live at ")
+	w.serves(repo, "from my folder")
+
+	run(0, "logout")
+	has(run(1, "deploy"), "not signed in")
+}
+
 func page(text string) []byte { return site(map[string]string{"index.html": text}) }
 
 func (w *world) upload(app string, zip []byte) string {

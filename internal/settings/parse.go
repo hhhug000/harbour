@@ -109,6 +109,7 @@ func parse(in Settings) (*Current, error) {
 	if err := errors.Join(
 		between("session length in days", l.SessionDays, 1, 365),
 		between("idle sign-out in days", l.IdleDays, 1, 365),
+		between("days the harbour command stays signed in", l.CLIDays, 1, 3650),
 		between("canary time", r.SoakSeconds, 0, 86_400),
 		between("drain time", r.DrainSeconds, 0, 600),
 		between("wait for an offline server", r.OfflineSeconds, 1, 3600),

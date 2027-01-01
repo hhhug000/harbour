@@ -33,6 +33,7 @@ type Control struct {
 	FirstUserIsAdmin  bool              // local testing only
 	BootstrapAdmin    string            // "provider:subject" or "provider:verified email"
 	BootstrapNodes    map[string]string // name to token, created at startup
+	CLIDir            string            // downloads of the harbour command, built into the image
 	LocalGateway      string            // local testing: where "localhost" providers really are
 
 	Registry        Registry
@@ -183,6 +184,7 @@ func LoadControl() (Control, error) {
 	default:
 		l.fail("HARBOUR_SIGNUP", errors.New("must be open or closed"))
 	}
+	c.CLIDir = optional("HARBOUR_CLI_DIR", "")
 	c.LocalGateway = optional("HARBOUR_LOCAL_GATEWAY", "")
 	if c.LocalGateway != "" && c.PublicURL != nil && !IsLocalhost(c.PublicURL.Hostname()) {
 		l.fail("HARBOUR_LOCAL_GATEWAY", errors.New("is only for testing on localhost"))

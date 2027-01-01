@@ -600,10 +600,11 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 	defer out.Close()
 
 	var sourceType string
+	var upload bool
 	var gitURL, branch *string
 	var sealed []byte
-	if err := e.Pool.QueryRow(ctx, `SELECT a.source_type, a.git_url, a.git_branch, d.env_enc FROM apps a JOIN deployments d ON d.app_id = a.id WHERE d.id = $1`, d.id).
-		Scan(&sourceType, &gitURL, &branch, &sealed); err != nil {
+	if err := e.Pool.QueryRow(ctx, `SELECT a.source_type, a.git_url, a.git_branch, d.env_enc, d.trigger = 'upload' FROM apps a JOIN deployments d ON d.app_id = a.id WHERE d.id = $1`, d.id).
+		Scan(&sourceType, &gitURL, &branch, &sealed, &upload); err != nil {
 		return internal(err)
 	}
 	env, err := e.Apps.Variables(ctx, sealed, d.appID)
@@ -614,7 +615,7 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 	limits := source.Limits{Bytes: c.Builds.MaxSourceMB << 20, Files: c.Builds.MaxSourceFiles}
 	options := source.Options{Folder: d.s.Folder, Dockerfile: d.s.Dockerfile, Start: d.s.StartCommand, Env: env}
 	var info source.Info
-	if sourceType == "zip" {
+	if upload {
 		f, err := os.Open(e.UploadPath(d.id))
 		if err != nil {
 			return errors.New("the uploaded file is missing; upload it again")
