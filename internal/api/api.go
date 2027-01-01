@@ -38,6 +38,7 @@ type Deps struct {
 	Logs        *applogs.Hub
 	RouterToken string
 	Dist        fs.FS
+	CLIDir      string // the harbour command for every system, or empty
 }
 
 func New(d Deps) (http.Handler, error) {
@@ -68,9 +69,10 @@ func New(d Deps) (http.Handler, error) {
 	api := r.Group("/api", noStore, h.sameOrigin)
 	user := h.register(r, api)
 	(&appHandler{d, h}).register(user)
-	(&adminHandler{d}).register(user.Group("", requireAdmin))
-	(&githubHandler{d, h}).register(r, user)
+	(&adminHandler{d}).register(user.Group("", dashboardOnly, requireAdmin))
+	(&githubHandler{d, h}).register(r, user.Group("", dashboardOnly))
 	(&machineHandler{d}).register(r)
+	(&cliHandler{d.CLIDir, h}).register(r)
 	r.NoRoute(spa(d.Dist, index))
 	return r, nil
 }

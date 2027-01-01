@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"image/jpeg"
@@ -320,6 +321,200 @@ fs.writeFileSync("build/index.js", 'require("http").createServer((q, r) => r.end
 	if n := warnings(id); n != 0 {
 		t.Fatalf("%d warning lines", n)
 	}
+}
+
+// The registry keeps the last successful versions and whatever runs.
+func TestRegistryCleanup(t *testing.T) {
+	t.Parallel()
+	w := setup(t, func(s *settings.Settings) { s.Builds.KeepVersions, s.Scaling.MinCopies = 2, 1 })
+	ctx := context.Background()
+	app := w.create(w.settings("tidy"))
+	type image struct{ id, name, digest string }
+	running := image{id: w.upload(app, page("one"))}
+	w.waitFor(running.id, "succeeded")
+	var ref string
+	if err := w.pool.QueryRow(ctx, `SELECT image_ref, image_digest FROM deployments WHERE id = $1`, running.id).Scan(&ref, &running.digest); err != nil {
+		t.Fatal(err)
+	}
+	host, name, _ := strings.Cut(strings.TrimSuffix(ref, ":1"), "/")
+	running.name = "running"
+	registry := func(method, path, contentType string, body []byte) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(method, "http://"+host+path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Accept", "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res
+	}
+	// Later versions are small images pushed by hand; building them is slow.
+	version := func(number int, status string) image {
+		t.Helper()
+		const manifestType = "application/vnd.oci.image.manifest.v1+json"
+		config := []byte(fmt.Sprintf(`{"version":%d}`, number))
+		digest := fmt.Sprintf("sha256:%x", sha256.Sum256(config))
+		location, _ := url.Parse(registry("POST", "/v2/"+name+"/blobs/uploads/", "", nil).Header.Get("Location"))
+		registry("PUT", location.Path+"?"+location.RawQuery+"&digest="+digest, "application/octet-stream", config)
+		res := registry("PUT", fmt.Sprintf("/v2/%s/manifests/%d", name, number), manifestType, fmt.Appendf(nil,
+			`{"schemaVersion":2,"mediaType":"%s","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"%s","size":%d},"layers":[]}`, manifestType, digest, len(config)))
+		i := image{name: fmt.Sprintf("%d, %s", number, status), digest: res.Header.Get("Docker-Content-Digest")}
+		if err := w.pool.QueryRow(ctx, `
+			INSERT INTO deployments (app_id, number, trigger, config, status, finished_at, image_ref, image_digest)
+			VALUES ($1, $2, 'upload', '{}', $3, now(), $4, $5) RETURNING id`, app, number, status, fmt.Sprintf("%s/%s:%d", host, name, number), i.digest).Scan(&i.id); err != nil {
+			t.Fatal(err)
+		}
+		return i
+	}
+	stored := func(i image) bool {
+		return registry("HEAD", "/v2/"+name+"/manifests/"+i.digest, "", nil).StatusCode == 200
+	}
+	clean := func() {
+		t.Helper()
+		if err := w.engine.CleanRegistry(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(i image, want bool) {
+		t.Helper()
+		if stored(i) != want {
+			t.Errorf("image of version %s is stored: %v", i.name, !want)
+		}
+		if (w.status(i.id).Digest != nil) != want {
+			t.Errorf("version %s can be run again: %v", i.name, !want)
+		}
+	}
+	oldest, failed, older := version(2, "succeeded"), version(3, "failed"), version(4, "succeeded")
+	newer, newest := version(5, "succeeded"), version(6, "failed")
+	if !stored(oldest) || !stored(newest) {
+		t.Fatal("the images were not pushed")
+	}
+	var busy string
+	if err := w.pool.QueryRow(ctx, `INSERT INTO deployments (app_id, number, trigger, config) VALUES ($1, 7, 'upload', '{}') RETURNING id`, app).Scan(&busy); err != nil {
+		t.Fatal(err)
+	}
+	clean()
+	check(oldest, true) // not while a deployment waits: it may need the image
+	if _, err := w.pool.Exec(ctx, `DELETE FROM deployments WHERE id = $1`, busy); err != nil {
+		t.Fatal(err)
+	}
+	clean()
+	check(running, true)
+	check(oldest, false)
+	check(failed, false)
+	check(older, true)
+	check(newer, true)
+	check(newest, true)
+	if status := w.callAs(w.cookie, "POST", "/api/deployments/"+oldest.id+"/redeploy", nil, nil); status != 409 {
+		t.Errorf("ran a deleted version again: %d", status)
+	}
+
+	w.call("DELETE", "/api/apps/"+app, nil, nil)
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
+		var left int
+		if err := w.pool.QueryRow(ctx, `SELECT count(*) FROM apps`).Scan(&left); err != nil {
+			t.Fatal(err)
+		}
+		if left == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the project was not deleted")
+		}
+	}
+	clean()
+	for _, i := range []image{running, older, newer, newest} {
+		if stored(i) {
+			t.Errorf("image of version %s outlived its project", i.name)
+		}
+	}
+}
+
+// The harbour command signs in through the dashboard and deploys a folder.
+func TestCommand(t *testing.T) {
+	t.Parallel()
+	w := setup(t, func(s *settings.Settings) { s.Scaling.MinCopies = 1 })
+	command := filepath.Join(t.TempDir(), "harbour")
+	if out, err := exec.Command("go", "build", "-o", command, "../../cmd/harbour-cli").CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	home, dir := t.TempDir(), filepath.Join(t.TempDir(), "My Site")
+	files := map[string]string{"index.html": "from my folder", ".env": "SECRET=1", "node_modules/x": "x"}
+	for name, body := range files {
+		os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prepare := func(args ...string) *exec.Cmd {
+		cmd := exec.Command(command, args...)
+		cmd.Dir = dir
+		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")} // no display, so no browser opens
+		return cmd
+	}
+	run := func(wantCode int, args ...string) string {
+		t.Helper()
+		cmd := prepare(args...)
+		out, _ := cmd.CombinedOutput()
+		if code := cmd.ProcessState.ExitCode(); code != wantCode {
+			t.Fatalf("harbour %v ended with %d, want %d:\n%s", args, code, wantCode, out)
+		}
+		return string(out)
+	}
+	has := func(out string, want ...string) {
+		t.Helper()
+		for _, part := range want {
+			if !strings.Contains(out, part) {
+				t.Fatalf("%q is missing in:\n%s", part, out)
+			}
+		}
+	}
+
+	has(run(1, "deploy", "--name", "x"), "not signed in")
+	login := prepare("login", w.control.URL)
+	stderr, err := login.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := login.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lines := bufio.NewScanner(stderr)
+	for lines.Scan() {
+		page, err := url.Parse(strings.TrimSpace(lines.Text()))
+		if err == nil && page.Path == "/cli" {
+			w.call("POST", "/api/cli/approve", map[string]string{"request": page.Query().Get("request"), "name": page.Query().Get("name")}, nil)
+		}
+	}
+	if err := login.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	has(run(0, "whoami"), " at "+w.control.URL)
+
+	has(run(1, "deploy"), "--name") // nobody is there to ask
+	out := run(0, "deploy", "--name", "My Site")
+	has(out, "Left out .env", "Uploading 1 files", "Detected Static site", "Live at ")
+	var list []apps.App
+	w.call("GET", "/api/apps", nil, &list)
+	if len(list) != 1 || list[0].Name != "My Site" || list[0].Subdomain != "my-site" {
+		t.Fatalf("%+v", list)
+	}
+	w.serves(list[0].ID, "from my folder")
+	has(run(0, "projects"), "My Site", "succeeded")
+
+	// A project with a repository takes the folder's files just the same.
+	s := w.settings("repo")
+	s["sourceType"], s["gitUrl"], s["dockerfilePath"] = "git", "https://git.invalid/x.git", ""
+	repo := w.create(s)
+	has(run(1, "link", "nothing"), "no project called")
+	run(0, "link", "repo")
+	has(run(0, "deploy"), "deploys from its repository", "Live at ")
+	w.serves(repo, "from my folder")
+
+	run(0, "logout")
+	has(run(1, "deploy"), "not signed in")
 }
 
 func page(text string) []byte { return site(map[string]string{"index.html": text}) }

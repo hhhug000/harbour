@@ -37,14 +37,19 @@ func (h *authHandler) register(r *gin.Engine, api *gin.RouterGroup) *gin.RouterG
 
 	api.GET("/auth/providers", func(c *gin.Context) { c.JSON(http.StatusOK, h.svc.Providers()) })
 
+	r.POST("/api/cli/token", noStore, h.collectCLI) // for the command, which has no session yet
+
 	user := api.Group("", h.requireUser)
 	user.GET("/me", func(c *gin.Context) { c.JSON(http.StatusOK, currentUser(c)) })
 	user.POST("/logout", h.logout)
-	user.GET("/identities", h.identities)
-	user.POST("/identities/link/:provider", h.link)
-	user.DELETE("/identities/:id", h.unlink)
-	user.GET("/sessions", h.sessions)
-	user.DELETE("/sessions/:id", h.revokeSession)
+
+	account := user.Group("", dashboardOnly)
+	account.GET("/identities", h.identities)
+	account.POST("/identities/link/:provider", h.link)
+	account.DELETE("/identities/:id", h.unlink)
+	account.GET("/sessions", h.sessions)
+	account.DELETE("/sessions/:id", h.revokeSession)
+	account.POST("/cli/approve", h.approveCLI)
 	return user
 }
 
@@ -90,13 +95,36 @@ func (h *authHandler) sameOrigin(c *gin.Context) {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return
 	}
+	if _, cli := cliToken(c); cli { // a browser cannot be made to send this, and its cookie is ignored
+		return
+	}
 	if c.GetHeader("Origin") != h.base(c) {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "request did not come from the dashboard"})
 	}
 }
 
+// cliToken returns the token of the harbour command, if the request has one.
+func cliToken(c *gin.Context) (string, bool) {
+	return strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
+}
+
+func (h *authHandler) identify(c *gin.Context) (auth.User, error) {
+	if token, cli := cliToken(c); cli {
+		return h.svc.AuthenticateCLI(c.Request.Context(), token)
+	}
+	return h.svc.Authenticate(c.Request.Context(), h.cookie(c, sessionCookie))
+}
+
+// dashboardOnly keeps the harbour command, whose token lies in a file, away
+// from everything but projects.
+func dashboardOnly(c *gin.Context) {
+	if currentUser(c).CLI {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "this is only possible in the dashboard"})
+	}
+}
+
 func (h *authHandler) requireUser(c *gin.Context) {
-	u, err := h.svc.Authenticate(c.Request.Context(), h.cookie(c, sessionCookie))
+	u, err := h.identify(c)
 	if errors.Is(err, auth.ErrNoSession) {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "not signed in"})
 		return
@@ -218,6 +246,34 @@ func (h *authHandler) logout(c *gin.Context) {
 	}
 	h.setCookie(c, sessionCookie, "", 0)
 	c.Status(http.StatusNoContent)
+}
+
+func (h *authHandler) approveCLI(c *gin.Context) {
+	var req struct{ Request, Name string }
+	if !bind(c, &req) {
+		return
+	}
+	err := h.svc.ApproveCLI(c.Request.Context(), currentUser(c).ID, req.Request, req.Name)
+	if errors.Is(err, auth.ErrBadFlow) {
+		err = apperr.Invalid("this request is not valid; run harbour login again")
+	}
+	respond(c, nil, err)
+}
+
+func (h *authHandler) collectCLI(c *gin.Context) {
+	var req struct{ Secret string }
+	if !bind(c, &req) {
+		return
+	}
+	token, user, err := h.svc.CollectCLI(c.Request.Context(), req.Secret, c.ClientIP())
+	if errors.Is(err, auth.ErrNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not approved yet"})
+		return
+	}
+	if err == nil {
+		slog.Info("signed in with the command", "user", user.ID)
+	}
+	respond(c, gin.H{"token": token, "user": user}, err)
 }
 
 func (h *authHandler) identities(c *gin.Context) {

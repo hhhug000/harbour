@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/hhhug000/harbour/internal/apperr"
@@ -21,10 +22,11 @@ import (
 )
 
 type Engine struct {
-	Pool    *pgxpool.Pool
-	Apps    *apps.Service
-	DataDir string
-	usage   usage
+	Pool         *pgxpool.Pool
+	Apps         *apps.Service
+	DataDir      string
+	usage        usage
+	cleanProblem atomic.Pointer[string]
 	// GitHubSource returns a clone URL and a short-lived token for an app.
 	GitHubSource func(ctx context.Context, appID string) (cloneURL, token string, err error)
 }
@@ -72,6 +74,7 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 		subdomain, sourceType string
 		deleting              bool
 		imageRef, digest, sha *string
+		removed               bool
 		message, framework    *string
 	)
 	c := e.config()
@@ -116,13 +119,16 @@ func (e *Engine) Enqueue(ctx context.Context, tx pgx.Tx, r Request) (string, err
 			return "", apperr.Conflict("upload a ZIP file to deploy this app")
 		}
 	case "redeploy":
-		err := tx.QueryRow(ctx, `SELECT image_ref, image_digest, commit_sha, commit_message, framework FROM deployments WHERE id::text = $1 AND app_id = $2`,
-			r.FromID, r.AppID).Scan(&imageRef, &digest, &sha, &message, &framework)
+		err := tx.QueryRow(ctx, `SELECT image_ref, image_digest, commit_sha, commit_message, framework, image_removed_at IS NOT NULL FROM deployments WHERE id::text = $1 AND app_id = $2`,
+			r.FromID, r.AppID).Scan(&imageRef, &digest, &sha, &message, &framework, &removed)
 		if err != nil {
 			return "", apperr.FromDB(err)
 		}
 		if digest == nil {
 			return "", apperr.Conflict("that deployment did not produce an image")
+		}
+		if removed {
+			return "", apperr.Conflict("that version is too old to run again: its image has been deleted")
 		}
 	}
 	config, err := json.Marshal(s)
@@ -222,8 +228,8 @@ type Deployment struct {
 	TriggeredBy *string    `json:"triggeredBy"`
 	CommitSHA   *string    `json:"commitSha"`
 	Message     *string    `json:"commitMessage"`
-	Digest      *string    `json:"imageDigest"`
-	Framework   *string    `json:"framework"` // what the source was detected as
+	Digest      *string    `json:"imageDigest"` // nil once the image is deleted
+	Framework   *string    `json:"framework"`   // what the source was detected as
 	Status      string     `json:"status"`
 	Error       *string    `json:"error"`
 	CreatedAt   time.Time  `json:"createdAt"`
@@ -242,7 +248,8 @@ type Step struct {
 }
 
 const selectDeployment = `
-	SELECT d.id, d.app_id, coalesce(d.number, 0), d.kind, d.trigger, u.display_name, d.commit_sha, d.commit_message, d.image_digest, d.framework,
+	SELECT d.id, d.app_id, coalesce(d.number, 0), d.kind, d.trigger, u.display_name, d.commit_sha, d.commit_message,
+	       CASE WHEN d.image_removed_at IS NULL THEN d.image_digest END, d.framework,
 	       d.status, d.error, d.created_at, d.started_at, d.finished_at
 	FROM deployments d LEFT JOIN users u ON u.id = d.triggered_by `
 

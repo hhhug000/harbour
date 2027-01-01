@@ -31,5 +31,6 @@ jobs:
           context: .
           file: docker/${{ matrix.component }}.Dockerfile
           push: true
+          build-args: VERSION=${{ steps.meta.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

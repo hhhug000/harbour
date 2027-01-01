@@ -94,7 +94,7 @@ func (h *appHandler) logs(c *gin.Context) {
 			}
 		case <-refresh.C:
 			// Signing out or losing access must end the stream.
-			if _, err := h.Auth.Authenticate(ctx, h.auth.cookie(c, sessionCookie)); err != nil {
+			if _, err := h.auth.identify(c); err != nil {
 				return
 			}
 			if _, err := h.Apps.Get(ctx, currentUser(c), a.ID); err != nil {

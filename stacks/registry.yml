@@ -21,6 +21,35 @@ services:
       REGISTRY_AUTH_HTPASSWD_PATH: /auth/htpasswd
       REGISTRY_HTTP_SECRET: ${REGISTRY_HTTP_SECRET:?}
       REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    # Harbour deletes old images, but only this frees their disk space. It must
+    # not run during a push, so it waits until nothing was written for 10
+    # minutes, and stops the registry for the seconds it takes. At most daily.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        config=/etc/docker/registry/config.yml data=/var/lib/registry
+        start() { registry serve $$config & pid=$$!; }
+        stop() { kill $$pid 2>/dev/null; wait $$pid; }
+        some() { [ -n "$$(find "$$@" 2>/dev/null | head -n 1)" ]; }
+        quiet() { ! some $$data/docker -mmin -$${CLEAN_QUIET_MINUTES:-10}; }
+        due() {
+          [ -d $$data/docker ] && quiet || return 1
+          [ -e $$data/.cleaned ] || return 0
+          some $$data/.cleaned -mmin +$${CLEAN_EVERY_MINUTES:-1440} && some $$data/docker -newer $$data/.cleaned
+        }
+        trap 'stop; exit 0' TERM INT
+        start
+        while sleep $${CLEAN_CHECK_SECONDS:-60} & wait $$!; kill -0 $$pid 2>/dev/null; do
+          due || continue
+          stop
+          if quiet; then
+            echo "Freeing the space of deleted images"
+            registry garbage-collect $$config 2>&1 | grep 'eligible for deletion$$'
+            touch $$data/.cleaned
+          fi
+          start
+        done
+        wait $$pid
     volumes:
       - harbour-registry:/var/lib/registry
       - registry-auth:/auth:ro

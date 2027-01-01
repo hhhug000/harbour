@@ -1,11 +1,13 @@
+import { useQuery } from "@tanstack/react-query"
 import { Plus } from "lucide-react"
 
-import { Field, PageTitle } from "@/components/common"
+import { ErrorText, Field, PageTitle } from "@/components/common"
 import { ListField, type LoginProvider, NumberField, SecretField, SectionForm, TextField, useSettings } from "@/components/section-form"
 import { Button } from "@/components/ui/button"
 import { Card, CardBody, CardFooter, CardHeader } from "@/components/ui/card"
 import { Input, Select } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
+import { api } from "@/lib/api"
 
 const two = "grid sm:grid-cols-2"
 
@@ -117,6 +119,13 @@ export function SignInSettings() {
               <div className="grid gap-5 sm:grid-cols-2">
                 <NumberField label="Stay signed in for" unit="days" value={v.sessionDays} onChange={(sessionDays) => set({ sessionDays })} hint="Applies to new sign-ins." />
                 <NumberField label="Sign out after inactivity" unit="days" value={v.idleDays} onChange={(idleDays) => set({ idleDays })} />
+                <NumberField
+                  label="Keep the harbour command signed in for"
+                  unit="days"
+                  value={v.cliDays}
+                  onChange={(cliDays) => set({ cliDays })}
+                  hint="Counted from the last time it was used."
+                />
               </div>
             </CardBody>
           </Card>
@@ -220,6 +229,11 @@ export function Rollouts() {
   )
 }
 
+function CleanupProblem() {
+  const { data } = useQuery({ queryKey: ["registry"], queryFn: () => api<{ problem: string }>("GET", "/registry") })
+  return data?.problem ? <ErrorText error={new Error(`Old versions could not be deleted: ${data.problem}`)} /> : null
+}
+
 export function Builds() {
   return (
     <SectionForm section="builds" title="Builds and registry" description="Where images are kept, and what a build may use.">
@@ -237,6 +251,26 @@ export function Builds() {
               />
               <TextField label="User name" value={v.registryUsername} onChange={(registryUsername) => set({ registryUsername })} />
               <SecretField label="Password or token" optional value={v.registryPassword} onChange={(registryPassword) => set({ registryPassword })} />
+              <TextField
+                label="Internal address"
+                placeholder={v.registry ? `https://${v.registry.split("/")[0]}` : "https://registry.example.com"}
+                value={v.registryUrl}
+                onChange={(registryUrl) => set({ registryUrl })}
+                hint="Where Harbour itself reaches the registry. With the registry stack: http://harbour-registry:5000. Enter the password again when you change it."
+              />
+            </CardBody>
+          </Card>
+          <Card>
+            <CardHeader title="Old versions" description="Images that no project needs are deleted from the registry. Running versions are always kept." />
+            <CardBody className={two}>
+              <NumberField
+                label="Versions to keep"
+                unit="per project"
+                value={v.keepVersions}
+                onChange={(keepVersions) => set({ keepVersions })}
+                hint="The last successful versions, so that you can go back to one."
+              />
+              <CleanupProblem />
             </CardBody>
           </Card>
           <Card>

@@ -73,6 +73,7 @@ write_env() {
   # Docker allows a registry without TLS at this address only.
   put REGISTRY_HOST 127.0.0.1
   put HARBOUR_REGISTRY "127.0.0.1:$(setting ROUTER_PORT)"
+  put HARBOUR_REGISTRY_URL http://harbour-registry:5000
   put HARBOUR_REGISTRY_USERNAME "$(setting REGISTRY_USERNAME)"
   put HARBOUR_REGISTRY_PASSWORD "$(setting REGISTRY_PASSWORD)"
 }

@@ -94,6 +94,13 @@ func parse(in Settings) (*Current, error) {
 	if strings.Contains(b.Registry, "://") || strings.ContainsAny(b.Registry, " @") {
 		return nil, errors.New("the registry must be a host with an optional path, without https://")
 	}
+	if b.RegistryURL = strings.TrimSpace(b.RegistryURL); b.RegistryURL != "" {
+		u, err := config.ParseBaseURL(b.RegistryURL)
+		if err != nil {
+			return nil, fmt.Errorf("the registry's internal address %w", err)
+		}
+		b.RegistryURL = u.String()
+	}
 	b.AllowPrivate = trimAll(b.AllowPrivate)
 	if c.AllowPrivate, err = config.ParsePrefixes(b.AllowPrivate); err != nil {
 		return nil, fmt.Errorf("private git servers: %w", err)
@@ -102,6 +109,7 @@ func parse(in Settings) (*Current, error) {
 	if err := errors.Join(
 		between("session length in days", l.SessionDays, 1, 365),
 		between("idle sign-out in days", l.IdleDays, 1, 365),
+		between("days the harbour command stays signed in", l.CLIDays, 1, 3650),
 		between("canary time", r.SoakSeconds, 0, 86_400),
 		between("drain time", r.DrainSeconds, 0, 600),
 		between("wait for an offline server", r.OfflineSeconds, 1, 3600),
@@ -109,6 +117,7 @@ func parse(in Settings) (*Current, error) {
 		between("build CPU", b.CPUMillis, 100, 256_000),
 		between("build processes", b.PIDs, 64, 1<<20),
 		between("build timeout", b.TimeoutMinutes, 1, 1440),
+		between("versions to keep", b.KeepVersions, 1, 1000),
 		between("upload size", b.MaxUploadMB, 1, 10_240),
 		between("source size", b.MaxSourceMB, 1, 102_400),
 		between("source files", b.MaxSourceFiles, 1, 5_000_000),

@@ -22,7 +22,7 @@ if [[ ${1:-} == quick ]]; then
   go test -race -count=1 ./...
   exit
 fi
-docker run -d --name "$id-registry" -p 127.0.0.1::5000 registry:2 >/dev/null
+docker run -d --name "$id-registry" -e REGISTRY_STORAGE_DELETE_ENABLED=true -p 127.0.0.1::5000 registry:2 >/dev/null
 HARBOUR_TEST_REGISTRY=127.0.0.1:$(port "$id-registry" 5000)
 export HARBOUR_TEST_REGISTRY
 go vet -tags e2e ./test/e2e

@@ -7,6 +7,7 @@ Proxy Host in Nginx Proxy Manager (NPM).
   needed: Harbour recognises JavaScript, Python, Go and static projects.
 - Each project starts as one copy. Harbour adds copies and raises limits while
   it is busy, undoes that when it is quiet, and moves copies off a dead server.
+- Or go to a folder and run `harbour deploy`, with [the harbour command](docs/cli.md).
 - Roll out copy by copy, or to a canary first. A new version gets traffic only
   once it is healthy; on failure Harbour stops or rolls every copy back.
 - Follow each project's output live, from every server it runs on.
@@ -127,6 +128,20 @@ copies** to 2, for everything or for one project, to avoid that.
 
 Control plane and agents must run the same version of Harbour.
 
+## Old versions
+
+Harbour deletes images nobody needs from the registry: it keeps the last five
+successful versions of each project, and whatever is running. **Admin, Builds and
+registry** sets how many, and says so if deleting does not work. A version whose
+image is gone stays in the list, but cannot be run again. Deleting a project
+deletes all its images.
+
+The registry stack frees the disk space by itself, at most once a day and only
+after ten minutes without a push. It restarts the registry for a few seconds to
+do so. With a registry of your own, turn on deleting
+(`REGISTRY_STORAGE_DELETE_ENABLED=true`) and run its garbage collection yourself.
+Hosted registries such as GHCR do not allow this; use their own clean-up rules.
+
 ## Project logs
 
 Project logs are read from the running containers and are not stored by
@@ -158,6 +173,7 @@ downloads it once, about 240 MB. Turn pictures off under **Admin, General**.
 scripts/test.sh          # everything, including real builds and rollouts
 scripts/test.sh quick    # without the end-to-end tests
 make images VERSION=dev
+go run ./cmd/harbour-cli help   # the harbour command
 ```
 
 Dashboard: `cd web && npm ci && npm run dev`, with the control plane on port 8080.

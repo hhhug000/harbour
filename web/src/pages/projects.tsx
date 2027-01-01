@@ -11,7 +11,7 @@ import { ago, api, type App, type User } from "@/lib/api"
 
 export function sourceLabel(d: { trigger: string; commitSha: string | null; commitMessage: string | null }) {
   if (d.commitSha) return d.commitMessage || d.commitSha.slice(0, 7)
-  return d.trigger === "upload" ? "ZIP upload" : "Earlier version"
+  return d.trigger === "upload" ? "Uploaded files" : "Earlier version"
 }
 
 const NewButton = () => (

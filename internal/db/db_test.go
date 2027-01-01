@@ -27,7 +27,7 @@ func TestMigrateConcurrentAndRepeated(t *testing.T) {
 	var tables int
 	err := pool.QueryRow(context.Background(),
 		`SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema()`).Scan(&tables)
-	if err != nil || tables != 20 { // 19 application tables and schema_migrations
+	if err != nil || tables != 22 { // 21 application tables and schema_migrations
 		t.Fatalf("got %d tables, %v", tables, err)
 	}
 }

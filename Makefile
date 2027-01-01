@@ -8,4 +8,4 @@ test:
 images: control router agent
 
 control router agent:
-	docker build -f docker/$@.Dockerfile -t $(IMAGE)-$@:$(VERSION) .
+	docker build --build-arg VERSION=$(VERSION) -f docker/$@.Dockerfile -t $(IMAGE)-$@:$(VERSION) .
