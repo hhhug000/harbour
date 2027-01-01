@@ -15,9 +15,10 @@ import (
 
 // Options say what to build. Empty fields are detected.
 type Options struct {
-	Folder     string // the project's folder in the source
-	Dockerfile string // relative to Folder
-	Start      string // the command that runs the app, without a Dockerfile
+	Folder     string            // the project's folder in the source
+	Dockerfile string            // relative to Folder
+	Start      string            // the command that runs the app, without a Dockerfile
+	Env        map[string]string // the variables it is built and run with
 }
 
 // Info describes a finished context.
@@ -26,6 +27,7 @@ type Info struct {
 	Folder    string
 	Detail    string // how it is built and run, for the log
 	Port      int    // that a Dockerfile exposes itself, not through its base image
+	Warnings  []string
 }
 
 // tree is a source that has not been packed yet.
@@ -72,6 +74,7 @@ type plan struct {
 	name, detail string
 	dockerfile   string
 	ignore       string
+	placeholders func(env map[string]string) []string // warnings; may be nil
 }
 
 // Dockerfiles that Harbour writes use only values checked here or fixed ones.
@@ -120,6 +123,9 @@ func detect(t tree, o Options) (*plan, Info, error) {
 		return nil, info, errors.New("could not tell how to run this. Harbour recognises JavaScript, Python and Go projects and folders with an index.html; anything else needs a Dockerfile")
 	}
 	info.Framework, info.Detail = p.name, p.detail
+	if p.placeholders != nil {
+		info.Warnings = p.placeholders(o.Env)
+	}
 	return p, info, nil
 }
 

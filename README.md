@@ -101,8 +101,11 @@ and on all addresses. Owners can enter the folder, start command, port, health
 check path or Dockerfile themselves under **Advanced** or the project's settings.
 
 The project's variables are available while it is built, along with `HARBOUR_URL`,
-the project's own address. Astro sites get it as their `site`, for feeds and
-sitemaps. Set `HARBOUR_URL` yourself to use another address. Variables such as
+the project's own address. Astro, Nuxt and SvelteKit get it automatically for
+sitemaps, feeds and links. For frameworks that only read it from a config file,
+the deployment log points out lines that still have a placeholder address. See
+[the site's own address](docs/frameworks.md#the-sites-own-address). Set
+`HARBOUR_URL` yourself to use another address. Variables such as
 `VITE_*` and `NEXT_PUBLIC_*` end up in the pages, so do not put secrets in them. A
 Dockerfile of your own can read them with
 `RUN --mount=type=secret,id=env . /run/secrets/env; ...`.

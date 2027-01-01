@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -591,12 +592,18 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 
 	var sourceType string
 	var gitURL, branch *string
-	if err := e.Pool.QueryRow(ctx, `SELECT source_type, git_url, git_branch FROM apps WHERE id = $1`, d.appID).Scan(&sourceType, &gitURL, &branch); err != nil {
+	var sealed []byte
+	if err := e.Pool.QueryRow(ctx, `SELECT a.source_type, a.git_url, a.git_branch, d.env_enc FROM apps a JOIN deployments d ON d.app_id = a.id WHERE d.id = $1`, d.id).
+		Scan(&sourceType, &gitURL, &branch, &sealed); err != nil {
+		return internal(err)
+	}
+	env, err := e.Apps.Variables(ctx, sealed, d.appID)
+	if err != nil {
 		return internal(err)
 	}
 	c := e.config()
 	limits := source.Limits{Bytes: c.Builds.MaxSourceMB << 20, Files: c.Builds.MaxSourceFiles}
-	options := source.Options{Folder: d.s.Folder, Dockerfile: d.s.Dockerfile, Start: d.s.StartCommand}
+	options := source.Options{Folder: d.s.Folder, Dockerfile: d.s.Dockerfile, Start: d.s.StartCommand, Env: env}
 	var info source.Info
 	if sourceType == "zip" {
 		f, err := os.Open(e.UploadPath(d.id))
@@ -653,6 +660,13 @@ func (e *Engine) fetch(ctx context.Context, d deployment, s step) error {
 		found += ". " + info.Detail
 	}
 	say(found)
+	for _, warning := range info.Warnings {
+		for line := range strings.Lines(warning) {
+			if err := e.log(ctx, d.id, s.ID, "stderr", strings.TrimRight(line, "\n")); err != nil {
+				slog.Warn("cannot write log", "error", err)
+			}
+		}
+	}
 	if _, err := e.Pool.Exec(ctx, `UPDATE deployments SET framework = $2, config = config || jsonb_build_object('exposedPort', $3::int) WHERE id = $1`, d.id, info.Framework, info.Port); err != nil {
 		return internal(err)
 	}

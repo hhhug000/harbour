@@ -153,6 +153,8 @@ func (t tree) node(start string) (*plan, error) {
 	build, adapter := fw.build, ""
 	if p.Scripts["build"] != "" {
 		build = pm + " run build"
+	} else if fw.dep == "vitepress" && p.Scripts["docs:build"] != "" { // as its own setup names it
+		build = pm + " run docs:build"
 	}
 	script := ""
 	for _, name := range []string{"start:prod", "start:production", "start"} {
@@ -200,6 +202,9 @@ func (t tree) node(start string) (*plan, error) {
 			fw.start, fw.out = "node ./dist/server/entry.mjs", ""
 		}
 	}
+
+	setBuild, setRun := t.addressVariables(fw, &p)
+	placeholders := func(env map[string]string) []string { return t.placeholders(fw, &p, env) }
 
 	code := ""
 	runtime := "node "
@@ -260,19 +265,19 @@ func (t tree) node(start string) (*plan, error) {
 	b.WriteString("FROM base AS build\n" + adapter + buildEnv + "COPY . .\n")
 	b.WriteString(installPackages(install, "ca-certificates git python3 make g++"))
 	if build != "" {
-		b.WriteString(withEnv(build))
+		b.WriteString(withEnv(setBuild + build))
 	}
 	detail := fmt.Sprintf("Using Node.js %d and %s", version, pm)
 	if start == "" {
 		b.WriteString(`RUN for d in ` + fw.out + `; do if [ -f "$d/index.html" ]; then cp -r "$d" /site && rm -rf /site/node_modules && exit 0; fi; done; ` +
 			`echo "The build made no index.html in: ` + strings.ReplaceAll(fw.out, " .", " the top folder") + `" >&2; exit 1` + "\n\n")
 		b.WriteString(nginx("COPY --from=build /site /site", fw.spa))
-		return &plan{name: fw.name, detail: detail + "; serving the built files with nginx", ignore: commonIgnore, dockerfile: b.String()}, nil
+		return &plan{name: fw.name, detail: detail + "; serving the built files with nginx", ignore: commonIgnore, dockerfile: b.String(), placeholders: placeholders}, nil
 	}
 	port := port(start+"\n"+p.Scripts[script], code, "3000")
 	b.WriteString("\nFROM base\nCOPY --from=build --chown=node:node /app /app\nRUN chown node:node /app\nUSER node\n" +
-		"ENV NODE_ENV=production HOST=0.0.0.0 HOSTNAME=0.0.0.0 PROTOCOL_HEADER=x-forwarded-proto PORT=" + port + "\nEXPOSE " + port + "\n" + command(start))
-	return &plan{name: fw.name, detail: detail + "; starting with: " + start, ignore: commonIgnore, dockerfile: b.String()}, nil
+		"ENV NODE_ENV=production HOST=0.0.0.0 HOSTNAME=0.0.0.0 PROTOCOL_HEADER=x-forwarded-proto PORT=" + port + "\nEXPOSE " + port + "\n" + command(setRun+start))
+	return &plan{name: fw.name, detail: detail + "; starting with: " + start, ignore: commonIgnore, dockerfile: b.String(), placeholders: placeholders}, nil
 }
 
 func (t tree) anyIndex() bool { p, _ := t.static(""); return p != nil }

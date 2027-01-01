@@ -22,7 +22,7 @@ tables wins.
 | Remix | `@remix-run/dev` | `remix-serve ./build/server/index.js` | No |
 | SvelteKit | `@sveltejs/kit` | `node build` | Yes |
 | SolidStart | `@solidjs/start` | `node .output/server/index.mjs` | No |
-| TanStack Start | `@tanstack/react-start` | with `nitro`: `node .output/server/index.mjs`; without: `srvx` | No |
+| TanStack Start | `@tanstack/react-start` | with `nitro`: `node .output/server/index.mjs`; without: `srvx` | Without `nitro` |
 | NestJS | `@nestjs/core` | `node dist/main` | Yes |
 | Express | `express` | main file | Yes |
 | Fastify | `fastify` | main file | Yes |
@@ -46,10 +46,10 @@ unknown address answers with `index.html`, so routing in the browser works.
 | Framework | Package | Output folder | Single page | Tested |
 | --- | --- | --- | --- | --- |
 | Astro | `astro` | `dist` | No | Yes |
-| Gatsby | `gatsby` | `public` | No | No |
-| Docusaurus | `@docusaurus/core` | `build` | No | No |
-| VitePress | `vitepress` | `.vitepress/dist` or `docs/.vitepress/dist` | No | No |
-| Eleventy | `@11ty/eleventy` | `_site` | No | No |
+| Gatsby | `gatsby` | `public` | No | Yes |
+| Docusaurus | `@docusaurus/core` | `build` | No | Yes |
+| VitePress | `vitepress` | `.vitepress/dist` or `docs/.vitepress/dist` | No | Yes |
+| Eleventy | `@11ty/eleventy` | `_site` | No | Yes |
 | Angular | `@angular/core` | `dist/*/browser` or `dist/*` | Yes | Yes |
 | Create React App | `react-scripts` | `build` | Yes | No |
 | Vue CLI | `@vue/cli-service` | `dist` | Yes | No |
@@ -57,13 +57,49 @@ unknown address answers with `index.html`, so routing in the browser works.
 | Parcel | `parcel` | `dist` | Yes | No |
 | Other sites with a `build` script | none | `dist`, `build`, `out`, `public`, `_site` or the top folder | No | No |
 
-Astro is built with `--site` set to the project's address, which replaces `site`
-in its config, unless the build script already has `--site`. Other frameworks
-can read the address from the `HARBOUR_URL` variable. Set that variable in the
-project to use another address.
-
 Astro with `@astrojs/node` runs as a server. So does any project here with a
 start script that runs a server of its own.
+
+### The site's own address
+
+Sitemaps, RSS feeds, canonical links and social previews need the site's public
+address. Every project gets it in `HARBOUR_URL`, while it is built and while it
+runs.
+
+- **Automatic**: Harbour passes the address on. Nothing to do.
+- **Config change**: the framework only reads the address from the project's own
+  files, which Harbour never changes. Use `process.env.HARBOUR_URL` there. If a
+  file still has a placeholder, such as `example.com` or `localhost`, the
+  deployment log shows the line and what to write instead.
+- **No setting**: the framework has no place for the address. Code can read
+  `HARBOUR_URL`.
+
+**Address tested** means a project with a sitemap or feed (for Vite, a canonical
+link) was built, and its output had the live address and no placeholder.
+
+| Framework | Site address | How | Address tested |
+| --- | --- | --- | --- |
+| Astro | Automatic | `--site`, which replaces `site` in the config | Yes |
+| Nuxt | Automatic | `NUXT_SITE_URL`, which the Nuxt SEO and sitemap modules read and which replaces `site.url` | Yes |
+| SvelteKit as a server | Automatic | `ORIGIN` | Yes, versions 2 and 3 |
+| SvelteKit, prerendered pages | Config change | `paths.origin`, or `prerender.origin` in version 2 | Yes, version 3 |
+| Next.js | Config change | `metadataBase` in the layout, `app/sitemap`, `app/robots` or `next-sitemap.config.js` | Yes |
+| TanStack Start | Config change | `sitemap.host` in `vite.config` | Yes |
+| Docusaurus | Config change | `url` in `docusaurus.config.js` | Yes |
+| Gatsby | Config change | `siteMetadata.siteUrl` in `gatsby-config.js` | Yes, with an RSS feed |
+| VitePress | Config change | `sitemap.hostname` in `.vitepress/config` | Yes |
+| Eleventy | Config change | the feed plugin's `metadata.base`, or `_data/metadata.js` | Yes |
+| Vite | Config change | tags in `index.html` | Yes |
+| Angular, Create React App, Vue CLI, Parcel | Config change | tags in `index.html` | No |
+| React Router, Remix, SolidStart | No setting | code in the sitemap or feed route | No |
+| NestJS, Express, Fastify, Hono, Koa, other Node.js apps | No setting | the app's own code | No |
+| Django | Not automatic | `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS` and the sites framework stay as the project sets them | No |
+| Other Python apps, Go | No setting | the app's own code | No |
+
+What the project sets itself always wins: `HARBOUR_URL`, `NUXT_SITE_URL`,
+`NUXT_PUBLIC_SITE_URL` or `ORIGIN` as a variable, `NUXT_SITE_URL` in `.env`, and
+`--site` in an Astro build script. Projects with their own Dockerfile are built
+as they are, and get `HARBOUR_URL` only.
 
 ### Package managers and versions
 

@@ -279,6 +279,49 @@ require("http").createServer((q, r) => { r.statusCode = 404; r.end(word) }).list
 	w.serves(app, "own\n", "own\n", "own\n")
 }
 
+// A server gets its own address in the variable its framework reads, unless the
+// project sets one. Placeholder addresses in the code are reported, not changed.
+func TestSiteAddress(t *testing.T) {
+	t.Parallel()
+	w := setup(t)
+	s := w.settings("shop")
+	s["dockerfilePath"], s["containerPort"], s["healthPath"] = "", 0, ""
+	app := w.create(s)
+	const config = "export default {\n  paths: { origin: 'https://example.com' },\n}\n"
+	code := map[string]string{
+		"package.json":     `{"scripts":{"build":"node make.js"},"dependencies":{"@sveltejs/kit":"file:./kit"}}`,
+		"kit/package.json": `{"name":"@sveltejs/kit","version":"3.0.0"}`,
+		"svelte.config.js": config,
+		"make.js": `const fs = require("fs"); fs.mkdirSync("build")
+fs.writeFileSync("build/config", fs.readFileSync("svelte.config.js"))
+fs.writeFileSync("build/index.js", 'require("http").createServer((q, r) => r.end(new URL(process.env.ORIGIN).hostname + " " + require("fs").readFileSync("build/config"))).listen(process.env.PORT)')`,
+	}
+	warnings := func(id string) (n int) {
+		if err := w.pool.QueryRow(context.Background(), `SELECT count(*) FROM deployment_logs WHERE deployment_id = $1 AND stream = 'stderr'
+			AND (line LIKE 'Warning: svelte.config.js line 2 %' OR line = '  Change to: paths: { origin: process.env.HARBOUR_URL || ''https://example.com'' },')`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	id := w.upload(app, site(code))
+	w.waitFor(id, "succeeded")
+	live := "shop.apps.test " + config
+	w.serves(app, live, live, live)
+	if n := warnings(id); n != 2 {
+		t.Fatalf("%d warning lines", n)
+	}
+
+	w.call("PATCH", "/api/apps/"+app+"/env", map[string]any{"set": map[string]string{"ORIGIN": "https://mine.test"}}, nil)
+	code["svelte.config.js"] = "export default {}"
+	id = w.upload(app, site(code))
+	w.waitFor(id, "succeeded")
+	own := "mine.test export default {}"
+	w.serves(app, own, own, own)
+	if n := warnings(id); n != 0 {
+		t.Fatalf("%d warning lines", n)
+	}
+}
+
 func page(text string) []byte { return site(map[string]string{"index.html": text}) }
 
 func (w *world) upload(app string, zip []byte) string {
@@ -390,7 +433,7 @@ func (w *world) serves(app string, want ...string) {
 }
 
 // load sends constant traffic and reports every response that is not 200.
-func (w *world) load(host string) (stop func()) {
+func (w *world) load(host string, pause time.Duration) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	var total, bad atomic.Int64
@@ -403,7 +446,7 @@ func (w *world) load(host string) (stop func()) {
 					}
 				}
 				total.Add(1)
-				time.Sleep(5 * time.Millisecond)
+				time.Sleep(pause)
 			}
 		})
 	}
@@ -500,7 +543,7 @@ func TestRolloutLifecycle(t *testing.T) {
 	w.serves(app, "v1", "v1", "v1")
 
 	// An update under load drops nothing.
-	stop := w.load(host)
+	stop := w.load(host, 5*time.Millisecond)
 	w.waitFor(w.upload(app, page("v2")), "succeeded")
 	stop()
 	w.serves(app, "v2", "v2", "v2")
@@ -513,7 +556,7 @@ func TestRolloutLifecycle(t *testing.T) {
 
 	// An administrator pins it to one server, which removes it from the others.
 	w.call("PUT", "/api/apps/"+app+"/overrides", map[string]any{"nodeIds": []string{w.nodes[2].ID}, "minCopies": 1, "maxCopies": 1}, nil)
-	stop = w.load(host)
+	stop = w.load(host, 5*time.Millisecond)
 	w.waitFor(w.upload(app, page("v3")), "succeeded")
 	stop()
 	w.serves(app, "v3")
@@ -545,14 +588,14 @@ func TestFailures(t *testing.T) {
 	w.waitFor(first, "succeeded")
 
 	// A version that never becomes healthy never gets traffic.
-	stop := w.load(host)
+	stop := w.load(host, 5*time.Millisecond)
 	w.waitFor(w.upload(app, site(map[string]string{"Dockerfile": "FROM nginx:alpine\nRUN rm /usr/share/nginx/html/index.html"})), "failed")
 	stop()
 	w.serves(app, "v2", "v2", "v2")
 
 	// Server 2 disappears after server 1 was switched: roll back.
 	w.stopAgent(1)
-	stop = w.load(host)
+	stop = w.load(host, 5*time.Millisecond)
 	w.waitFor(w.upload(app, page("v3")), "rolled_back")
 	stop()
 	w.serves(app, "v2", "v2", "v2")
@@ -614,7 +657,7 @@ func TestCanaryAndRestart(t *testing.T) {
 
 	// Cancelling while the canary is watched puts the old version back.
 	canary(60)
-	stop := w.load("canary.apps.test")
+	stop := w.load("canary.apps.test", 5*time.Millisecond)
 	second := w.upload(app, page("new"))
 	w.waitStep(second, "soak", "running")
 	time.Sleep(500 * time.Millisecond)
@@ -876,7 +919,8 @@ func TestScaling(t *testing.T) {
 			t.Fatalf("%s: %s", script, out)
 		}
 	}
-	stop := w.load("busy.apps.test")
+	// Light enough that it does not keep the app busy by itself on a slow computer.
+	stop := w.load("busy.apps.test", 25*time.Millisecond)
 
 	// Short of CPU: a second copy on another server, then higher limits.
 	inside("touch /tmp/burn; (while [ -e /tmp/burn ]; do :; done) >/dev/null 2>&1 &")
