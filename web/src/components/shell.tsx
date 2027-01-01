@@ -1,6 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
 import {
-  Anchor,
   ArrowLeft,
   Blocks,
   Boxes,
@@ -28,6 +27,7 @@ import {
 import { type ComponentType, type ReactNode, useEffect, useState } from "react"
 import { Link, NavLink, useLocation } from "react-router"
 
+import { Mark } from "@/components/art"
 import { useAction } from "@/components/common"
 import { Button } from "@/components/ui/button"
 import { api, type App, type User } from "@/lib/api"
@@ -69,7 +69,7 @@ function Items({ items }: { items: Item[] }) {
       className={({ isActive }) =>
         cn(
           "flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50",
-          isActive && "bg-accent font-medium text-foreground",
+          isActive && "bg-tint font-medium text-link hover:bg-tint hover:text-link",
         )
       }
     >
@@ -134,9 +134,7 @@ function Navigation({ me }: { me: User }) {
 function Brand() {
   return (
     <Link to="/" className="flex items-center gap-2.5 font-semibold tracking-tight">
-      <span className="grid size-7 place-items-center rounded-md bg-primary text-primary-foreground">
-        <Anchor className="size-4" aria-hidden />
-      </span>
+      <Mark className="size-7" />
       Harbour
     </Link>
   )
@@ -164,7 +162,7 @@ export function Shell({ me, children }: { me: User; children: ReactNode }) {
             <Navigation me={me} />
           </nav>
           <div className="flex items-center gap-2.5 border-t p-3">
-            <span className="grid size-8 shrink-0 place-items-center rounded-full bg-accent text-xs font-medium" aria-hidden>
+            <span className="grid size-8 shrink-0 place-items-center rounded-full bg-tint text-xs font-medium text-link" aria-hidden>
               {me.name.slice(0, 2).toUpperCase()}
             </span>
             <Link to="/account" className="min-w-0 flex-1 text-sm">

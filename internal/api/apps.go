@@ -59,6 +59,17 @@ func (h *appHandler) register(r *gin.RouterGroup) {
 		respond(c, v, err)
 	})
 	r.PATCH("/apps/:id/env", h.changeEnv)
+	r.GET("/apps/:id/screenshot", func(c *gin.Context) {
+		if a, ok := h.app(c); ok {
+			image, err := h.Rollout.Screenshot(c.Request.Context(), a.ID)
+			if err != nil {
+				fail(c, err)
+				return
+			}
+			c.Header("Cache-Control", "private, max-age=86400") // the address changes with the picture
+			c.Data(http.StatusOK, "image/jpeg", image)
+		}
+	})
 	r.GET("/apps/:id/logs", h.logs)
 	r.GET("/apps/:id/scale", func(c *gin.Context) {
 		if a, ok := h.app(c); ok {

@@ -24,7 +24,7 @@ export interface LoginProvider {
 }
 
 export interface AllSettings {
-  general: { publicUrl: string; appsDomain: string; trustedProxies: string[]; routes: { host: string; target: string }[] }
+  general: { publicUrl: string; appsDomain: string; trustedProxies: string[]; routes: { host: string; target: string }[]; screenshots: boolean }
   login: { openSignup: boolean; sessionDays: number; idleDays: number; providers: LoginProvider[] }
   rollout: { strategy: string; soakSeconds: number; failurePolicy: string; drainSeconds: number; offlineSeconds: number }
   builds: {

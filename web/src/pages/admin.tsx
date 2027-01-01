@@ -90,7 +90,7 @@ export function Servers() {
     <>
       <PageTitle description="A project starts on the emptiest server that is online and takes projects. Between equals, the order here decides.">Servers</PageTitle>
       {token && (
-        <Card className="border-foreground/40">
+        <Card className="border-primary/50">
           <CardHeader
             title={`Token for ${token.name}`}
             description="Set it as HARBOUR_NODE_TOKEN in that server's agent stack. It is not shown again."

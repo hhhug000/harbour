@@ -42,6 +42,7 @@ type General struct {
 	AppsDomain     string   `json:"appsDomain"`
 	TrustedProxies []string `json:"trustedProxies"` // empty: what the router's stack says
 	Routes         []Route  `json:"routes"`
+	Screenshots    bool     `json:"screenshots"` // of every project's front page
 }
 
 // Route sends a hostname to a fixed address, such as the image registry.
@@ -114,7 +115,7 @@ type GitHub struct {
 // FromConfig turns the stack's environment into the initial settings.
 func FromConfig(c config.Control) Settings {
 	s := Settings{
-		General: General{AppsDomain: c.AppsDomain, TrustedProxies: []string{}, Routes: []Route{}},
+		General: General{AppsDomain: c.AppsDomain, TrustedProxies: []string{}, Routes: []Route{}, Screenshots: true},
 		Login:   Login{OpenSignup: c.OpenSignup, SessionDays: 30, IdleDays: 7, Providers: c.Providers},
 		Rollout: Rollout{Strategy: "sequential", SoakSeconds: 300, FailurePolicy: "rollback", DrainSeconds: 10, OfflineSeconds: 90},
 		Builds: Builds{

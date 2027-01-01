@@ -3,6 +3,7 @@ import { FileArchive, FolderGit2, GitBranch, Plus, Search } from "lucide-react"
 import { useState } from "react"
 import { Link } from "react-router"
 
+import { Preview, Scene } from "@/components/art"
 import { Empty, ErrorText, PageTitle, Status } from "@/components/common"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -36,7 +37,7 @@ export function ProjectsPage({ me }: { me: User }) {
         </div>
       )}
       {apps.data?.length === 0 && (
-        <Empty title="No projects yet">
+        <Empty title="No projects yet" art={<Scene wide className="h-52 w-full max-w-md rounded-lg" />}>
           <p>Deploy a repository or a ZIP file and it gets its own address.</p>
           <NewButton />
         </Empty>
@@ -54,27 +55,29 @@ export function ProjectsPage({ me }: { me: User }) {
 function ProjectCard({ app: a, mine }: { app: App; mine: boolean }) {
   const Source = a.sourceType === "zip" ? FileArchive : a.sourceType === "github" ? FolderGit2 : GitBranch
   return (
-    <li className="group relative flex flex-col gap-4 rounded-xl border bg-card p-5 transition-[border-color,box-shadow] focus-within:ring-[3px] focus-within:ring-ring/50 hover:border-foreground/25 hover:shadow-sm">
-      <div className="flex items-center gap-3">
-        <span className="grid size-10 shrink-0 place-items-center rounded-full border bg-muted text-sm font-semibold uppercase" aria-hidden>
-          {a.name.slice(0, 1)}
-        </span>
+    <li className="group relative flex flex-col overflow-hidden rounded-xl border bg-card transition-[border-color,box-shadow] focus-within:ring-[3px] focus-within:ring-ring/50 hover:border-primary/50 hover:shadow-md">
+      <div className="overflow-hidden border-b">
+        <Preview app={a} className="transition-transform duration-300 group-hover:scale-[1.02] motion-reduce:transition-none" />
+      </div>
+      <div className="flex flex-1 flex-col gap-3 p-5">
         <div className="min-w-0">
-          <Link to={`/projects/${a.id}`} className="block truncate font-medium outline-none after:absolute after:inset-0">
-            {a.name}
-          </Link>
-          <a href={a.url} target="_blank" rel="noreferrer" className="relative z-10 block truncate text-sm text-muted-foreground hover:text-foreground hover:underline">
+          <div className="flex items-center justify-between gap-3">
+            <Link to={`/projects/${a.id}`} className="truncate font-semibold tracking-tight outline-none after:absolute after:inset-0">
+              {a.name}
+            </Link>
+            <Status value={a.deleting ? "deleting" : a.last?.status} />
+          </div>
+          <a href={a.url} target="_blank" rel="noreferrer" className="relative z-10 inline-block max-w-full truncate align-top text-sm text-link hover:underline">
             {a.hostname}
           </a>
         </div>
-      </div>
-      <p className="flex min-w-0 items-center gap-2 text-sm">
-        <Source className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-        <span className="truncate">{a.deleting ? "Being removed from its servers" : a.last ? sourceLabel(a.last) : "Not deployed yet"}</span>
-      </p>
-      <div className="flex items-center justify-between gap-3 text-sm text-muted-foreground">
-        <Status value={a.deleting ? "deleting" : a.last?.status} />
-        <span className="truncate">{mine ? a.last && ago(a.last.createdAt) : a.owner}</span>
+        <div className="mt-auto flex items-center justify-between gap-3 text-[13px] text-muted-foreground">
+          <span className="flex min-w-0 items-center gap-2">
+            <Source className="size-4 shrink-0" aria-hidden />
+            <span className="truncate">{a.deleting ? "Being removed from its servers" : a.last ? sourceLabel(a.last) : "Not deployed yet"}</span>
+          </span>
+          <span className="max-w-[45%] shrink-0 truncate">{mine ? a.last && ago(a.last.createdAt) : a.owner}</span>
+        </div>
       </div>
     </li>
   )

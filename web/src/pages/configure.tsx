@@ -54,6 +54,17 @@ export function General() {
             </CardBody>
           </Card>
           <Card>
+            <CardHeader title="Project pictures" />
+            <CardBody>
+              <Switch
+                label="Take screenshots of projects"
+                hint="After each deployment and once a day, a server opens the project's front page in a throwaway browser. The browser is downloaded to each server once, about 240 MB."
+                checked={v.screenshots}
+                onCheckedChange={(screenshots) => set({ screenshots })}
+              />
+            </CardBody>
+          </Card>
+          <Card>
             <CardHeader title="Trusted proxies" />
             <CardBody>
               <ListField

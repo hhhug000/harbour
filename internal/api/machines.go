@@ -23,6 +23,7 @@ func (h *machineHandler) register(r *gin.Engine) {
 	a := r.Group("/agent/v1", h.requireNode)
 	a.POST("/poll", h.poll)
 	a.POST("/usage", h.usage)
+	a.POST("/screenshots", h.screenshot)
 	a.POST("/logs", h.waitLogs)
 	a.POST("/logs/:id", h.pushLogs)
 	a.POST("/steps/:id/progress", h.progress)
@@ -98,8 +99,20 @@ func (h *machineHandler) poll(c *gin.Context) {
 func (h *machineHandler) usage(c *gin.Context) {
 	var r agentapi.UsageReport
 	if bind(c, &r) {
-		node := c.GetString("node")
-		respond(c, agentapi.UsageReply{NodeID: node}, h.Rollout.Record(c.Request.Context(), node, r))
+		ctx, reply := c.Request.Context(), agentapi.UsageReply{NodeID: c.GetString("node")}
+		err := h.Rollout.Record(ctx, reply.NodeID, r)
+		if err == nil && r.Idle {
+			reply.Screenshot, err = h.Rollout.WantScreenshot(ctx, reply.NodeID)
+		}
+		respond(c, reply, err)
+	}
+}
+
+func (h *machineHandler) screenshot(c *gin.Context) {
+	var s agentapi.Screenshot
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 2*agentapi.MaxScreenshot)
+	if bind(c, &s) {
+		respond(c, nil, h.Rollout.SaveScreenshot(c.Request.Context(), c.GetString("node"), s))
 	}
 }
 

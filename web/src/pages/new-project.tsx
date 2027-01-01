@@ -174,7 +174,7 @@ function Progress({ index, reachable, go }: { index: number; reachable: number; 
               onClick={() => go(s)}
               className="group w-full space-y-2 rounded-sm text-left outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
             >
-              <span className={cn("block h-1 rounded-full transition-colors duration-300", i <= index ? "bg-foreground" : "bg-border")} />
+              <span className={cn("block h-1 rounded-full transition-colors duration-300", i <= index ? "bg-primary" : "bg-border")} />
               <span
                 className={cn(
                   "flex items-center gap-1 text-[13px] group-enabled:cursor-pointer group-enabled:group-hover:text-foreground",
@@ -346,7 +346,7 @@ function SourceStep({ source, fixed, choose, back }: { source: SourceType | null
             return (
               <li key={key}>
                 <button type="button" disabled={missing || (fixed && key !== source)} className={cn(row, "px-6 py-5")} onClick={() => choose(key)}>
-                  <span className="grid size-10 shrink-0 place-items-center rounded-lg border bg-muted">
+                  <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-tint text-link">
                     <Icon className="size-5" aria-hidden />
                   </span>
                   <span className="min-w-0 flex-1">
@@ -397,7 +397,7 @@ function RepoStep({ repo, choose, leaving, back, next }: RepoProps) {
         <Heading hint="Harbour needs to see your repositories first. You come back here afterwards.">Link your GitHub account</Heading>
         <Card>
           <CardBody className="items-center py-12 text-center">
-            <span className="grid size-12 place-items-center rounded-xl border bg-muted">
+            <span className="grid size-12 place-items-center rounded-xl bg-tint text-link">
               <FolderGit2 className="size-6" aria-hidden />
             </span>
             <Button type="button" disabled={link.isPending} onClick={() => link.mutate()}>
@@ -546,11 +546,11 @@ function ZipStep({ file, choose, back, next }: { file: File | null; choose: (fil
               take(e.dataTransfer.files[0])
             }}
             className={cn(
-              "flex flex-col items-center gap-3 rounded-lg border border-dashed px-6 py-14 text-center text-sm transition-colors outline-none hover:border-foreground/40 hover:bg-muted/50 focus-visible:ring-[3px] focus-visible:ring-ring/50",
-              over && "border-foreground bg-muted",
+              "flex flex-col items-center gap-3 rounded-lg border border-dashed px-6 py-14 text-center text-sm transition-colors outline-none hover:border-primary/60 hover:bg-muted/50 focus-visible:ring-[3px] focus-visible:ring-ring/50",
+              over && "border-primary bg-tint",
             )}
           >
-            <span className="pointer-events-none grid size-12 place-items-center rounded-xl border bg-muted">
+            <span className="pointer-events-none grid size-12 place-items-center rounded-xl bg-tint text-link">
               {file ? <FileArchive className="size-6" aria-hidden /> : <Upload className="size-6" aria-hidden />}
             </span>
             <span className="pointer-events-none">
@@ -621,7 +621,7 @@ function DeployStep({ draft, source, code, value, onChange, env, onEnv, go, pend
         <ul className="divide-y">
           {facts.map(([step, icon, title, detail]) => (
             <li key={step} className="flex items-center gap-4 px-6 py-4 text-sm">
-              <span className="grid size-10 shrink-0 place-items-center rounded-lg border bg-muted" aria-hidden>
+              <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-tint text-link" aria-hidden>
                 {icon}
               </span>
               <span className="min-w-0 flex-1">

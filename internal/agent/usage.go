@@ -29,8 +29,12 @@ func (a *Agent) reportUsage(ctx context.Context) {
 		} else {
 			previous = now
 			var reply agentapi.UsageReply
+			report.Idle = !a.shooting.Load()
 			if _, err := a.call(callCtx, "/agent/v1/usage", report, &reply); err == nil { // Run reports connection problems
 				node = reply.NodeID
+				if reply.Screenshot != nil && a.shooting.CompareAndSwap(false, true) {
+					a.shots <- *reply.Screenshot
+				}
 			}
 		}
 		cancel()

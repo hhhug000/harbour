@@ -68,6 +68,8 @@ export interface App extends Settings {
   sourceType: SourceType
   hasGitToken: boolean
   deleting: boolean
+  /** When the picture was taken, or null without one. */
+  screenshot: number | null
   live: { nodeId: string; nodeName: string; deploymentId: string; number: number }[]
   last: Pick<Deployment, "id" | "number" | "status" | "trigger" | "commitSha" | "commitMessage" | "framework" | "createdAt"> | null
   overrides?: Overrides

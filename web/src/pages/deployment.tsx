@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 
 import { ErrorText, list, PageTitle, Status, useAction } from "@/components/common"
+import { Terminal } from "@/components/log-view"
 import { Button } from "@/components/ui/button"
 import { Card, CardHeader } from "@/components/ui/card"
 import { api, type Deployment, type Step, when } from "@/lib/api"
@@ -70,12 +71,6 @@ export function DeploymentPage() {
   const { state, lines, lost } = useEvents(id, () => navigate("/"))
   const cancel = useAction(() => api("POST", `/deployments/${id}/cancel`))
 
-  const box = useRef<HTMLDivElement>(null)
-  const pinned = useRef(true)
-  useEffect(() => {
-    if (pinned.current && box.current) box.current.scrollTop = box.current.scrollHeight
-  }, [lines])
-
   if (!state) return lost ? <ErrorText error="This deployment cannot be loaded." /> : null
   const d = state.deployment
   return (
@@ -130,25 +125,14 @@ export function DeploymentPage() {
         </Card>
         <Card>
           <CardHeader title="Build and rollout log" />
-          <div
-            ref={box}
-            tabIndex={0}
-            role="log"
-            aria-label="Deployment log"
-            className="mt-4 h-[32rem] overflow-auto border-t bg-muted/40 px-6 py-3 font-mono text-xs leading-5"
-            onScroll={(e) => {
-              const el = e.currentTarget
-              pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
-            }}
-          >
-            {lines.map((l) => (
-              <div
-                key={l.id}
-                className={cn("break-words whitespace-pre-wrap", l.stream === "stderr" && "text-destructive", l.stream === "system" && "font-semibold")}
-              >
-                {l.line}
-              </div>
-            ))}
+          <div className="mt-4">
+            <Terminal label="Deployment log" className="h-[32rem]" content={lines}>
+              {lines.map((l) => (
+                <div key={l.id} className={cn("px-6 break-words whitespace-pre-wrap", l.stream === "stderr" && "text-red-300", l.stream === "system" && "font-semibold text-[#9cc0ff]")}>
+                  {l.line}
+                </div>
+              ))}
+            </Terminal>
           </div>
         </Card>
       </div>

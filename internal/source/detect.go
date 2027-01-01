@@ -272,7 +272,8 @@ func nginx(copy string, singlePage bool) string {
 		fallback = "/index.html"
 	}
 	return `FROM nginx:alpine
-ENV PORT=80 NGINX_ENVSUBST_FILTER='^PORT$'
+ENV PORT=80 NGINX_ENVSUBST_FILTER='^PORT$' NGINX_ENTRYPOINT_QUIET_LOGS=1
+RUN sed -i 's/ notice;/ warn;/' /etc/nginx/nginx.conf
 COPY <<'EOF' /etc/nginx/templates/default.conf.template
 server {
   listen ${PORT};

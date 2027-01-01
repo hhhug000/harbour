@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/http/cgi"
@@ -61,7 +62,7 @@ type world struct {
 
 const loopback = "127.0.0.1"
 
-func setup(t *testing.T) *world {
+func setup(t *testing.T, change ...func(*settings.Settings)) *world {
 	registry := os.Getenv("HARBOUR_TEST_REGISTRY")
 	if registry == "" {
 		t.Fatal("HARBOUR_TEST_REGISTRY is not set; use scripts/test.sh")
@@ -80,6 +81,10 @@ func setup(t *testing.T) *world {
 		s.Rollout.DrainSeconds, s.Rollout.OfflineSeconds = 1, 4
 		s.Limits.MemoryMB, s.Limits.CPUMillis, s.Limits.HealthTimeout = 64, 500, 20
 		s.Scaling.Enabled, s.Scaling.MinCopies = false, 3 // one per server
+		s.General.Screenshots = false
+		for _, f := range change {
+			f(s)
+		}
 	})
 	w.store = store
 	appsSvc := &apps.Service{Pool: w.pool, Sealer: sealer, Config: store}
@@ -410,6 +415,58 @@ func (w *world) load(host string) (stop func()) {
 		if bad.Load() > 0 || total.Load() < 50 {
 			w.t.Errorf("%d of %d requests failed", bad.Load(), total.Load())
 		}
+	}
+}
+
+// The picture shows the page as a visitor sees it, after its scripts ran.
+func TestScreenshot(t *testing.T) {
+	t.Parallel()
+	w := setup(t, func(s *settings.Settings) { s.General.Screenshots, s.Scaling.MinCopies = true, 1 })
+	app := w.create(w.settings("photo"))
+	picture := func(want bool) apps.App {
+		t.Helper()
+		for deadline := time.Now().Add(3 * time.Minute); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+			var a apps.App
+			w.call("GET", "/api/apps/"+app, nil, &a)
+			var done bool
+			w.pool.QueryRow(context.Background(), `SELECT coalesce((SELECT done FROM app_screenshots WHERE app_id = $1 AND version_id = $2), false)`, app, a.Last.ID).Scan(&done)
+			if done && (a.Screenshot != nil) == want {
+				return a
+			}
+		}
+		t.Fatal("no screenshot in time")
+		return apps.App{}
+	}
+	w.waitFor(w.upload(app, page(`<body><script>
+		alert("hello")
+		if (location.hostname === "photo.apps.test") setTimeout(() => document.body.style.background = "rgb(0, 80, 200)", 800)
+	</script>`)), "succeeded")
+	picture(true)
+	req, _ := http.NewRequest("GET", w.control.URL+"/api/apps/"+app+"/screenshot", nil)
+	req.Header.Set("Cookie", w.cookie)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	img, err := jpeg.Decode(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, g, b, _ := img.At(640, 400).RGBA()
+	if size := img.Bounds().Size(); size.X != 1280 || size.Y != 800 || r>>8 > 10 || g>>8 < 70 || g>>8 > 90 || b>>8 < 190 {
+		t.Fatalf("%v, colour %d %d %d", size, r>>8, g>>8, b>>8)
+	}
+
+	// An API has no page. The old picture must not stay.
+	s := w.settings("photo")
+	s["healthPath"] = ""
+	w.call("PUT", "/api/apps/"+app, s, nil)
+	w.waitFor(w.upload(app, site(map[string]string{"Dockerfile": "FROM nginx:alpine\nRUN rm /usr/share/nginx/html/index.html"})), "succeeded")
+	picture(false)
+	out, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=harbour.screenshot", "--filter", "label=harbour.node="+w.nodes[0].ID).Output()
+	if len(out) > 0 {
+		t.Fatal("a browser is still there")
 	}
 }
 

@@ -86,6 +86,7 @@ type UsageReport struct {
 	CPUs       int     `json:"cpus"`
 	MemoryMB   int64   `json:"memoryMb"`
 	Containers []Usage `json:"containers"`
+	Idle       bool    `json:"idle"` // ready to take a screenshot
 }
 
 type Usage struct {
@@ -97,7 +98,26 @@ type Usage struct {
 // UsageReply tells an agent which node it is: several agents may share a
 // Docker daemon, and each reports only its own containers.
 type UsageReply struct {
-	NodeID string `json:"nodeId"`
+	NodeID     string             `json:"nodeId"`
+	Screenshot *ScreenshotRequest `json:"screenshot,omitempty"`
+}
+
+// ScreenshotRequest asks for a picture of an app's front page.
+type ScreenshotRequest struct {
+	NodeID       string `json:"nodeId"`
+	AppID        string `json:"appId"`
+	DeploymentID string `json:"deploymentId"`
+	ContainerID  string `json:"containerId"`
+	URL          string `json:"url"` // its public address
+}
+
+// MaxScreenshot is the largest picture in bytes.
+const MaxScreenshot = 1 << 20
+
+type Screenshot struct {
+	AppID        string `json:"appId"`
+	DeploymentID string `json:"deploymentId"`
+	Image        []byte `json:"image"` // JPEG; empty if there is no page to show
 }
 
 type Result struct {

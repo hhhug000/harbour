@@ -10,6 +10,7 @@ Proxy Host in Nginx Proxy Manager (NPM).
 - Roll out copy by copy, or to a canary first. A new version gets traffic only
   once it is healthy; on failure Harbour stops or rolls every copy back.
 - Follow each project's output live, from every server it runs on.
+- See a picture of each project's front page, taken after every deployment.
 - Sign in with any OpenID Connect or OAuth 2.0 provider.
 - Change settings in the admin panel. They apply at once.
 
@@ -127,6 +128,16 @@ Control plane and agents must run the same version of Harbour.
 
 Project logs are read from the running containers and are not stored by
 Harbour, so they go when a version is replaced.
+
+## Project pictures
+
+After each deployment, and once a day, a server that runs the project opens its
+front page in a throwaway browser container and sends the picture to the control
+plane. Only people who can see the project can see it. A project whose `/` is
+not a web page gets a drawing instead.
+
+The browser has no access to the server and is removed afterwards. Each server
+downloads it once, about 240 MB. Turn pictures off under **Admin, General**.
 
 ## Security notes
 

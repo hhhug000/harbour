@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hhhug000/harbour/internal/agentapi"
@@ -35,6 +36,8 @@ type Agent struct {
 	token     string
 	advertise netip.Addr
 	http      *http.Client
+	shots     chan agentapi.ScreenshotRequest
+	shooting  atomic.Bool
 }
 
 // New connects to the local Docker daemon and fails if it cannot be reached.
@@ -43,7 +46,7 @@ func New(ctx context.Context, control *url.URL, token string, advertise netip.Ad
 	if err != nil {
 		return nil, fmt.Errorf("docker client: %w", err)
 	}
-	a := &Agent{docker: cli, control: control, token: token, advertise: advertise, http: &http.Client{}}
+	a := &Agent{docker: cli, control: control, token: token, advertise: advertise, http: &http.Client{}, shots: make(chan agentapi.ScreenshotRequest, 1)}
 	if err := a.Check(ctx); err != nil {
 		cli.Close()
 		return nil, err
@@ -70,6 +73,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer wg.Wait()
 	wg.Go(func() { a.serveLogs(ctx) })
 	wg.Go(func() { a.reportUsage(ctx) })
+	wg.Go(func() { a.screenshots(ctx) })
 	slots := make(chan struct{}, maxTasks)
 	connected := false
 	for {

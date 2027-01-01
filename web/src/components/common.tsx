@@ -79,10 +79,11 @@ export function PageTitle({ children, description, action }: { children: ReactNo
   )
 }
 
-export function Empty({ title, children }: { title: string; children?: ReactNode }) {
+export function Empty({ title, art, children }: { title: string; art?: ReactNode; children?: ReactNode }) {
   return (
     <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed px-6 py-16 text-center">
-      <p className="font-medium">{title}</p>
+      {art}
+      <p className={cn("font-medium", art && "mt-3 text-lg")}>{title}</p>
       <div className="flex max-w-md flex-col items-center gap-4 text-sm text-muted-foreground">{children}</div>
     </div>
   )

@@ -78,6 +78,7 @@ type App struct {
 	Live        []Instance `json:"live"`
 	Owner       string     `json:"owner"`
 	Last        *Latest    `json:"last"`                // newest deployment
+	Screenshot  *int64     `json:"screenshot"`          // when it was taken; nil if there is none
 	Overrides   *Overrides `json:"overrides,omitempty"` // for administrators
 }
 
@@ -122,7 +123,8 @@ const selectApp = `
 	          'commitMessage', commit_message, 'framework', framework, 'createdAt', created_at) FROM deployments WHERE app_id = a.id AND kind <> 'scale' ORDER BY number DESC LIMIT 1),
 	       (SELECT coalesce(json_agg(json_build_object('nodeId', n.id, 'nodeName', n.name, 'deploymentId', d.id, 'number', d.number) ORDER BY n.name, i.slot), '[]')
 	        FROM app_instances i JOIN nodes n ON n.id = i.node_id JOIN deployments d ON d.id = i.deployment_id
-	        WHERE i.app_id = a.id AND i.state = 'live')
+	        WHERE i.app_id = a.id AND i.state = 'live'),
+	       (SELECT extract(epoch FROM taken_at)::bigint FROM app_screenshots WHERE app_id = a.id AND image IS NOT NULL)
 	FROM apps a`
 
 func (s *Service) scan(row pgx.CollectableRow, admin bool) (App, error) {
@@ -132,7 +134,7 @@ func (s *Service) scan(row pgx.CollectableRow, admin bool) (App, error) {
 	err := row.Scan(&a.ID, &a.OwnerUserID, &a.OwnerOrgID, &a.Name, &a.Subdomain, &a.Hostname, &a.SourceType, &a.GitURL, &a.GitBranch,
 		&a.GitHubRepoID, &a.HasGitToken, &a.AutoDeploy, &a.DockerfilePath, &a.Folder, &a.StartCommand, &a.ContainerPort, &o.MemoryMB,
 		&o.CPUMillis, &o.Strategy, &o.SoakSeconds, &o.FailurePolicy, &a.HealthPath, &o.HealthTimeout, &a.MultiServer, &o.MinCopies, &o.MaxCopies,
-		&a.Deleting, &a.CreatedAt, &o.NodeIDs, &a.Owner, &last, &live)
+		&a.Deleting, &a.CreatedAt, &o.NodeIDs, &a.Owner, &last, &live, &a.Screenshot)
 	if err != nil {
 		return a, err
 	}
@@ -144,12 +146,12 @@ func (s *Service) scan(row pgx.CollectableRow, admin bool) (App, error) {
 			return a, err
 		}
 	}
-	a.URL = s.address(a.Hostname)
+	a.URL = s.Address(a.Hostname)
 	return a, json.Unmarshal(live, &a.Live)
 }
 
-// address returns where visitors find an app.
-func (s *Service) address(hostname string) string {
+// Address returns where visitors find an app.
+func (s *Service) Address(hostname string) string {
 	public := s.Config.Get().PublicURL
 	u := *public
 	u.Host = hostname
@@ -535,7 +537,7 @@ func (s *Service) Variables(ctx context.Context, sealed []byte, appID string) (m
 		if err := s.Pool.QueryRow(ctx, `SELECT hostname FROM apps WHERE id = $1`, appID).Scan(&hostname); err != nil {
 			return nil, err
 		}
-		env["HARBOUR_URL"] = s.address(hostname)
+		env["HARBOUR_URL"] = s.Address(hostname)
 	}
 	return env, nil
 }

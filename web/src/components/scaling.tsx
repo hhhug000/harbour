@@ -16,7 +16,7 @@ function Meter({ label, used, limit, text }: { label: string; used: number | nul
         <span className="tabular-nums">{text}</span>
       </p>
       <div className="h-1.5 overflow-hidden rounded-full bg-accent" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)}>
-        <div className={cn("h-full rounded-full transition-[width]", percent > 90 ? "bg-destructive" : percent > 70 ? "bg-busy" : "bg-foreground")} style={{ width: `${percent}%` }} />
+        <div className={cn("h-full rounded-full transition-[width]", percent > 90 ? "bg-destructive" : percent > 70 ? "bg-busy" : "bg-primary")} style={{ width: `${percent}%` }} />
       </div>
     </div>
   )
@@ -32,7 +32,7 @@ export function Scaling({ app }: { app: string }) {
     <Card>
       <CardHeader title="Usage" />
       {s.copies.length === 0 && <p className="px-6 pt-2 pb-5 text-sm text-muted-foreground">Not running.</p>}
-      <ul className={`mt-5 ${list}`}>
+      <ul className={`mt-4 ${list}`}>
         {s.copies.map((c) => (
           <li key={c.copy} className="gap-x-8">
             <span className="w-36">
