@@ -903,7 +903,7 @@ func TestScaling(t *testing.T) {
 	// The limit is one copy per server it may use, which is two.
 	w.call("PATCH", "/api/nodes/"+w.nodes[2].ID, map[string]any{"name": "server-3", "isBuilder": true, "acceptsApps": false}, nil)
 	w.call("PATCH", "/api/apps/"+app+"/env", map[string]any{"set": map[string]string{"GREETING": "first"}}, nil)
-	first := w.upload(app, site(map[string]string{"Dockerfile": "FROM nginx:alpine\nCMD [\"sh\", \"-c\", \"printf \\\"$GREETING\\\" > /usr/share/nginx/html/index.html; exec nginx -g 'daemon off;'\"]"}))
+	first := w.upload(app, site(map[string]string{"Dockerfile": "FROM nginx:alpine\nRUN sed -i 's/worker_processes.*/worker_processes 1;/' /etc/nginx/nginx.conf\nCMD [\"sh\", \"-c\", \"printf \\\"$GREETING\\\" > /usr/share/nginx/html/index.html; exec nginx -g 'daemon off;'\"]"}))
 	w.waitFor(first, "succeeded")
 	w.serves(app, "first") // one copy, although there are three servers
 	// A changed variable waits for the next deployment, also in new copies.
@@ -939,8 +939,9 @@ func TestScaling(t *testing.T) {
 	w.scaled(app, func(s rollout.Scale) bool { return len(s.Copies) == 1 && s.Copies[0].CPUMillis == 500 })
 	w.serves(app, "first")
 
-	// Short of memory: a higher limit, not another copy.
-	inside("dd if=/dev/zero of=/dev/shm/fill bs=1M count=42")
+	// Short of memory: a higher limit, not another copy. This alone is over 80% of
+	// 64 MB; with one worker nginx adds little, however many processors there are.
+	inside("dd if=/dev/zero of=/dev/shm/fill bs=1M count=52")
 	s = w.scaled(app, func(s rollout.Scale) bool { return s.Copies[0].MemoryMB == 128 })
 	if len(s.Copies) != 1 {
 		t.Errorf("%d copies", len(s.Copies))
