@@ -93,8 +93,22 @@ link) was built, and its output had the live address and no placeholder.
 | Angular, Create React App, Vue CLI, Parcel | Config change | tags in `index.html` | No |
 | React Router, Remix, SolidStart | No setting | code in the sitemap or feed route | No |
 | NestJS, Express, Fastify, Hono, Koa, other Node.js apps | No setting | the app's own code | No |
-| Django | Not automatic | `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS` and the sites framework stay as the project sets them | No |
+| Django | Automatic, if `ALLOWED_HOSTS` allows it | the address of each request; see below | Yes |
 | Other Python apps, Go | No setting | the app's own code | No |
+
+Django takes the address from each request:
+
+- Harbour sets `FORWARDED_ALLOW_IPS=*`, so gunicorn believes the router when it
+  says a visit uses HTTPS. Without that, Django refuses forms with error 403 and
+  sitemaps link to `http`. `CSRF_TRUSTED_ORIGINS` is then only needed for forms on
+  other sites. Keep the app's port reachable by Harbour's servers only, or set
+  the variable yourself to the addresses to trust.
+- `ALLOWED_HOSTS` must have the project's address, or every page answers with
+  error 400. The deployment log shows the line to change if it is a plain list
+  without the address.
+- The sites framework keeps its address in the database and starts with
+  `example.com`. The deployment log says so; change it under Sites in Django's
+  admin. Harbour never changes the database.
 
 What the project sets itself always wins: `HARBOUR_URL`, `NUXT_SITE_URL`,
 `NUXT_PUBLIC_SITE_URL` or `ORIGIN` as a variable, `NUXT_SITE_URL` in `.env`, and

@@ -2,6 +2,7 @@ package source
 
 import (
 	"fmt"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -199,4 +200,77 @@ func shorten(line string) string {
 		return string(r[:300]) + "..."
 	}
 	return line
+}
+
+var (
+	settingsModule = regexp.MustCompile(`DJANGO_SETTINGS_MODULE["']\s*,\s*["']([\w.]+)["']`)
+	starImport     = regexp.MustCompile(`(?m)^\s*from\s+\.(\w+)\s+import\s+\*`)
+	allowedHosts   = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*(?::[^=\n]+)?=\s*[\[(]([^\])]*)[\])]`)
+	pythonString   = regexp.MustCompile(`"([^"\n]*)"|'([^'\n]*)'`)
+	sitesModel     = regexp.MustCompile(`get_model\(\s*["']sites["']|django\.contrib\.sites\.models`)
+)
+
+// djangoWarnings points out settings that refuse the project's address, or that
+// keep another one. Only plain lists are judged: the rest is known when it runs.
+func (t tree) djangoWarnings(env map[string]string) []string {
+	address, err := url.Parse(env["HARBOUR_URL"])
+	if err != nil || address.Hostname() == "" {
+		return nil
+	}
+	host := strings.ToLower(address.Hostname())
+	module := env["DJANGO_SETTINGS_MODULE"]
+	if module == "" {
+		if m := settingsModule.FindStringSubmatch(t.read("manage.py")); m != nil {
+			module = m[1]
+		}
+	}
+	base := strings.ReplaceAll(module, ".", "/")
+	queue := []string{t.first(base+".py", base+"/__init__.py")}
+	all := ""
+	var found, text string
+	var at []int
+	for seen := 0; seen < len(queue) && seen < 10; seen++ {
+		name := queue[seen]
+		source := t.read(name)
+		code := comments.ReplaceAllStringFunc(source, blank)
+		all += code + "\n"
+		if m := allowedHosts.FindStringSubmatchIndex(code); m != nil {
+			found, text, at = name, source, m
+		}
+		for _, m := range starImport.FindAllStringSubmatch(code, -1) {
+			if next := path.Join(path.Dir(name), m[1]+".py"); t.has(next) && !slices.Contains(queue, next) {
+				queue = append(queue, next)
+			}
+		}
+	}
+
+	var out []string
+	// Mentioned once, so nothing else adds to it.
+	if at != nil && strings.Count(all, "ALLOWED_HOSTS") == 1 {
+		list := comments.ReplaceAllStringFunc(text, blank)[at[2]:at[3]]
+		var hosts []string
+		allowed := false
+		for _, m := range pythonString.FindAllStringSubmatch(list, -1) {
+			h := m[1] + m[2]
+			hosts = append(hosts, h)
+			h = strings.ToLower(h)
+			allowed = allowed || h == "*" || h == host || (strings.HasPrefix(h, ".") && strings.HasSuffix("."+host, h))
+		}
+		if plain := strings.Trim(pythonString.ReplaceAllString(list, ""), ", \t\r\n") == ""; plain && !allowed {
+			if len(hosts) == 0 { // an empty list allows these during development
+				hosts = []string{"localhost", "127.0.0.1"}
+			}
+			out = append(out, fmt.Sprintf("Warning: %s line %d does not allow this project's address, so Django answers every page with error 400.\n  Now:       %s\n  Change to: ALLOWED_HOSTS = [\"%s\"]",
+				found, strings.Count(text[:at[0]], "\n")+1, shorten(strings.Join(strings.Fields(text[at[0]:at[1]]), " ")), strings.Join(append([]string{host}, hosts...), `", "`)))
+		}
+	}
+	if strings.Contains(all, "django.contrib.sites\"") || strings.Contains(all, "django.contrib.sites'") {
+		for name := range t.names {
+			if path.Ext(name) == ".py" && strings.Contains(name, "migrations/") && sitesModel.MatchString(t.read(name)) {
+				return out // the project sets it itself
+			}
+		}
+		out = append(out, fmt.Sprintf("Note: this project uses Django's sites framework, which keeps its address in the database and starts with example.com.\n  If sitemaps, feeds or emails show example.com, change the domain to %s under Sites in Django's admin.", address.Host))
+	}
+	return out
 }

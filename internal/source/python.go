@@ -226,10 +226,17 @@ func (t tree) python(start string) (*plan, error) {
 	}
 	df += collect + "\nFROM base\nRUN useradd --create-home app\nCOPY --from=build /opt/venv /opt/venv\nCOPY --from=build --chown=app /app /app\nRUN chown app /app\nUSER app\n" +
 		"ENV HOST=0.0.0.0 GRADIO_SERVER_NAME=0.0.0.0 PORT=" + p + "\nEXPOSE " + p + "\n"
+	var warnings func(map[string]string) []string
+	if name == "Django" {
+		// gunicorn then believes the router about HTTPS. Without it Django refuses
+		// every form, and its sitemaps link to http.
+		df += "ENV FORWARDED_ALLOW_IPS=*\n"
+		warnings = t.djangoWarnings
+	}
 	if name == "Gradio" {
 		runs = "GRADIO_SERVER_PORT=$PORT " + runs
 	}
-	return &plan{name: name, detail: "Using Python " + version + " and " + tool + "; starting with: " + runs, ignore: commonIgnore, dockerfile: df + command(runs)}, nil
+	return &plan{name: name, detail: "Using Python " + version + " and " + tool + "; starting with: " + runs, ignore: commonIgnore, dockerfile: df + command(runs), placeholders: warnings}, nil
 }
 
 // module turns app/main.py into app.main.

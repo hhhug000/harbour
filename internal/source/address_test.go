@@ -76,3 +76,39 @@ func TestAddressVariables(t *testing.T) {
 		}
 	}
 }
+
+func TestDjangoWarnings(t *testing.T) {
+	project := func(settings string, more ...string) tree {
+		return files(append([]string{"requirements.txt", "django", "shop/wsgi.py", "",
+			"manage.py", "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shop.settings')", "shop/settings.py", settings}, more...)...)
+	}
+	const sites = "INSTALLED_APPS = [\n  'django.contrib.sites',\n]"
+	for name, c := range map[string]struct {
+		files tree
+		want  string // part of the only warning; empty if there must be none
+	}{
+		"empty":                    {project("DEBUG = False\nALLOWED_HOSTS = []\n"), "shop/settings.py line 2 does not allow this project's address, so Django answers every page with error 400.\n  Now:       ALLOWED_HOSTS = []\n  Change to: ALLOWED_HOSTS = [\"blog.apps.test\", \"localhost\", \"127.0.0.1\"]"},
+		"other hosts":              {project("ALLOWED_HOSTS = [\n  'a.test',  # old\n]"), `Change to: ALLOWED_HOSTS = ["blog.apps.test", "a.test"]`},
+		"imported":                 {files("requirements.txt", "django", "shop/wsgi.py", "", "manage.py", `"DJANGO_SETTINGS_MODULE", "shop.settings.live"`, "shop/settings/live.py", "from .base import *", "shop/settings/base.py", "ALLOWED_HOSTS = []"), "shop/settings/base.py line 1 "},
+		"sites":                    {project(sites), "change the domain to blog.apps.test under Sites"},
+		"exact":                    {project("ALLOWED_HOSTS = ['blog.apps.test']"), ""},
+		"subdomains":               {project("ALLOWED_HOSTS = ['.apps.test']"), ""},
+		"everything":               {project("ALLOWED_HOSTS = ['*']"), ""},
+		"from a variable":          {project("ALLOWED_HOSTS = [os.environ['HOST']]"), ""},
+		"from a function":          {project("ALLOWED_HOSTS = env.list('HOSTS')"), ""},
+		"added to later":           {project("ALLOWED_HOSTS = []\nALLOWED_HOSTS += hosts"), ""},
+		"sites not in use":         {project("INSTALLED_APPS = [\n  # 'django.contrib.sites',\n]"), ""},
+		"sites set by a migration": {project(sites, "shop/migrations/0002_site.py", "apps.get_model('sites', 'Site')"), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, info, err := detect(c.files, Options{Env: map[string]string{"HARBOUR_URL": "https://blog.apps.test"}})
+			if err != nil || info.Framework != "Django" {
+				t.Fatal(info, err)
+			}
+			got := strings.Join(info.Warnings, "\n")
+			if (c.want == "") != (got == "") || len(info.Warnings) > 1 || !strings.Contains(got, c.want) {
+				t.Errorf("got %q", got)
+			}
+		})
+	}
+}
