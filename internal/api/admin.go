@@ -22,6 +22,7 @@ func (h *adminHandler) register(r *gin.RouterGroup) {
 		v, err := h.Settings.View(c.Request.Context())
 		respond(c, v, err)
 	})
+	r.GET("/registry", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"problem": h.Rollout.CleanProblem()}) })
 	r.PUT("/settings/:section", func(c *gin.Context) {
 		var raw json.RawMessage
 		if bind(c, &raw) {

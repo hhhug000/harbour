@@ -70,6 +70,8 @@ type Builds struct {
 	Registry         string   `json:"registry"`
 	RegistryUsername string   `json:"registryUsername"`
 	RegistryPassword string   `json:"registryPassword"`
+	RegistryURL      string   `json:"registryUrl"`  // where the control plane reaches it; empty: https://<registry>
+	KeepVersions     int      `json:"keepVersions"` // images per project to run again
 	MemoryMB         int64    `json:"memoryMb"`
 	CPUMillis        int64    `json:"cpuMillis"`
 	PIDs             int64    `json:"pids"`
@@ -120,6 +122,7 @@ func FromConfig(c config.Control) Settings {
 		Rollout: Rollout{Strategy: "sequential", SoakSeconds: 300, FailurePolicy: "rollback", DrainSeconds: 10, OfflineSeconds: 90},
 		Builds: Builds{
 			Registry: c.Registry.Prefix, RegistryUsername: c.Registry.Username, RegistryPassword: c.Registry.Password,
+			RegistryURL: c.Registry.URL, KeepVersions: 5,
 			MemoryMB: c.Build.MemoryMB, CPUMillis: c.Build.CPUMillis, PIDs: c.Build.PIDs, TimeoutMinutes: c.Build.TimeoutMinutes,
 			MaxUploadMB: c.MaxUploadBytes >> 20, MaxSourceMB: 1024, MaxSourceFiles: 50_000, AllowPrivate: []string{},
 		},
@@ -348,7 +351,7 @@ func keepSecrets(next, old *Settings) error {
 		h, _, _ := strings.Cut(strings.TrimSpace(prefix), "/")
 		return strings.ToLower(h)
 	}
-	keep(&next.Builds.RegistryPassword, old.Builds.RegistryPassword, host(next.Builds.Registry) == host(old.Builds.Registry), "registry password")
+	keep(&next.Builds.RegistryPassword, old.Builds.RegistryPassword, host(next.Builds.Registry) == host(old.Builds.Registry) && sameURL(next.Builds.RegistryURL, old.Builds.RegistryURL), "registry password")
 	keep(&next.GitHub.ClientSecret, old.GitHub.ClientSecret, true, "")
 	keep(&next.GitHub.WebhookSecret, old.GitHub.WebhookSecret, true, "")
 	keep(&next.GitHub.PrivateKey, old.GitHub.PrivateKey, true, "")
@@ -363,6 +366,10 @@ func keepSecrets(next, old *Settings) error {
 		keep(&p.ClientSecret, before.ClientSecret, sameProvider(before, *p), "client secret of "+p.Name)
 	}
 	return err
+}
+
+func sameURL(a, b string) bool {
+	return a == b || strings.TrimSuffix(strings.TrimSpace(a), "/") == strings.TrimSuffix(b, "/")
 }
 
 func sameProvider(a, b config.Provider) bool {

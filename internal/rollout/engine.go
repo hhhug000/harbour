@@ -77,6 +77,7 @@ func (e *Engine) Run(ctx context.Context, workers int) error {
 		})
 	}
 	wg.Go(func() { e.scale(ctx) })
+	wg.Go(func() { e.clean(ctx) })
 	wg.Wait()
 	return nil
 }
@@ -399,8 +400,16 @@ func (e *Engine) finish(ctx context.Context, d deployment) error {
 		status = *d.outcome
 	}
 	if d.kind == "teardown" && status == "succeeded" {
-		_, err := e.Pool.Exec(ctx, `DELETE FROM apps WHERE id = $1`, d.appID)
-		return err
+		return pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO removed_repositories (repository)
+				SELECT DISTINCT regexp_replace(image_ref, ':[0-9]+$', '') FROM deployments WHERE app_id = $1 AND image_ref IS NOT NULL
+				ON CONFLICT DO NOTHING`, d.appID); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `DELETE FROM apps WHERE id = $1`, d.appID)
+			return err
+		})
 	}
 	return pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) error {
 		if d.kind == "scale" && status == "succeeded" { // the next deployment starts with these limits

@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"image/jpeg"
@@ -319,6 +320,115 @@ fs.writeFileSync("build/index.js", 'require("http").createServer((q, r) => r.end
 	w.serves(app, own, own, own)
 	if n := warnings(id); n != 0 {
 		t.Fatalf("%d warning lines", n)
+	}
+}
+
+// The registry keeps the last successful versions and whatever runs.
+func TestRegistryCleanup(t *testing.T) {
+	t.Parallel()
+	w := setup(t, func(s *settings.Settings) { s.Builds.KeepVersions, s.Scaling.MinCopies = 2, 1 })
+	ctx := context.Background()
+	app := w.create(w.settings("tidy"))
+	type image struct{ id, name, digest string }
+	running := image{id: w.upload(app, page("one"))}
+	w.waitFor(running.id, "succeeded")
+	var ref string
+	if err := w.pool.QueryRow(ctx, `SELECT image_ref, image_digest FROM deployments WHERE id = $1`, running.id).Scan(&ref, &running.digest); err != nil {
+		t.Fatal(err)
+	}
+	host, name, _ := strings.Cut(strings.TrimSuffix(ref, ":1"), "/")
+	running.name = "running"
+	registry := func(method, path, contentType string, body []byte) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(method, "http://"+host+path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Accept", "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res
+	}
+	// Later versions are small images pushed by hand; building them is slow.
+	version := func(number int, status string) image {
+		t.Helper()
+		const manifestType = "application/vnd.oci.image.manifest.v1+json"
+		config := []byte(fmt.Sprintf(`{"version":%d}`, number))
+		digest := fmt.Sprintf("sha256:%x", sha256.Sum256(config))
+		location, _ := url.Parse(registry("POST", "/v2/"+name+"/blobs/uploads/", "", nil).Header.Get("Location"))
+		registry("PUT", location.Path+"?"+location.RawQuery+"&digest="+digest, "application/octet-stream", config)
+		res := registry("PUT", fmt.Sprintf("/v2/%s/manifests/%d", name, number), manifestType, fmt.Appendf(nil,
+			`{"schemaVersion":2,"mediaType":"%s","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"%s","size":%d},"layers":[]}`, manifestType, digest, len(config)))
+		i := image{name: fmt.Sprintf("%d, %s", number, status), digest: res.Header.Get("Docker-Content-Digest")}
+		if err := w.pool.QueryRow(ctx, `
+			INSERT INTO deployments (app_id, number, trigger, config, status, finished_at, image_ref, image_digest)
+			VALUES ($1, $2, 'upload', '{}', $3, now(), $4, $5) RETURNING id`, app, number, status, fmt.Sprintf("%s/%s:%d", host, name, number), i.digest).Scan(&i.id); err != nil {
+			t.Fatal(err)
+		}
+		return i
+	}
+	stored := func(i image) bool {
+		return registry("HEAD", "/v2/"+name+"/manifests/"+i.digest, "", nil).StatusCode == 200
+	}
+	clean := func() {
+		t.Helper()
+		if err := w.engine.CleanRegistry(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(i image, want bool) {
+		t.Helper()
+		if stored(i) != want {
+			t.Errorf("image of version %s is stored: %v", i.name, !want)
+		}
+		if (w.status(i.id).Digest != nil) != want {
+			t.Errorf("version %s can be run again: %v", i.name, !want)
+		}
+	}
+	oldest, failed, older := version(2, "succeeded"), version(3, "failed"), version(4, "succeeded")
+	newer, newest := version(5, "succeeded"), version(6, "failed")
+	if !stored(oldest) || !stored(newest) {
+		t.Fatal("the images were not pushed")
+	}
+	var busy string
+	if err := w.pool.QueryRow(ctx, `INSERT INTO deployments (app_id, number, trigger, config) VALUES ($1, 7, 'upload', '{}') RETURNING id`, app).Scan(&busy); err != nil {
+		t.Fatal(err)
+	}
+	clean()
+	check(oldest, true) // not while a deployment waits: it may need the image
+	if _, err := w.pool.Exec(ctx, `DELETE FROM deployments WHERE id = $1`, busy); err != nil {
+		t.Fatal(err)
+	}
+	clean()
+	check(running, true)
+	check(oldest, false)
+	check(failed, false)
+	check(older, true)
+	check(newer, true)
+	check(newest, true)
+	if status := w.callAs(w.cookie, "POST", "/api/deployments/"+oldest.id+"/redeploy", nil, nil); status != 409 {
+		t.Errorf("ran a deleted version again: %d", status)
+	}
+
+	w.call("DELETE", "/api/apps/"+app, nil, nil)
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
+		var left int
+		if err := w.pool.QueryRow(ctx, `SELECT count(*) FROM apps`).Scan(&left); err != nil {
+			t.Fatal(err)
+		}
+		if left == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the project was not deleted")
+		}
+	}
+	clean()
+	for _, i := range []image{running, older, newer, newest} {
+		if stored(i) {
+			t.Errorf("image of version %s outlived its project", i.name)
+		}
 	}
 }
 

@@ -31,6 +31,8 @@ export interface AllSettings {
     registry: string
     registryUsername: string
     registryPassword: string
+    registryUrl: string
+    keepVersions: number
     memoryMb: number
     cpuMillis: number
     pids: number

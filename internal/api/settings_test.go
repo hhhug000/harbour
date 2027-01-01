@@ -50,6 +50,9 @@ func TestSettings(t *testing.T) {
 		t.Fatalf("not encrypted: %v", err)
 	}
 	// A saved secret is not sent to another server.
+	v.Builds.RegistryURL = "http://evil.test"
+	save(400, "builds", v.Builds)
+	v.Builds.RegistryURL = ""
 	v.Builds.Registry = "evil.test"
 	save(400, "builds", v.Builds)
 

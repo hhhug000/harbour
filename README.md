@@ -127,6 +127,20 @@ copies** to 2, for everything or for one project, to avoid that.
 
 Control plane and agents must run the same version of Harbour.
 
+## Old versions
+
+Harbour deletes images nobody needs from the registry: it keeps the last five
+successful versions of each project, and whatever is running. **Admin, Builds and
+registry** sets how many, and says so if deleting does not work. A version whose
+image is gone stays in the list, but cannot be run again. Deleting a project
+deletes all its images.
+
+The registry stack frees the disk space by itself, at most once a day and only
+after ten minutes without a push. It restarts the registry for a few seconds to
+do so. With a registry of your own, turn on deleting
+(`REGISTRY_STORAGE_DELETE_ENABLED=true`) and run its garbage collection yourself.
+Hosted registries such as GHCR do not allow this; use their own clean-up rules.
+
 ## Project logs
 
 Project logs are read from the running containers and are not stored by

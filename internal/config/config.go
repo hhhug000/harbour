@@ -43,7 +43,7 @@ type Control struct {
 }
 
 // Registry is where built images go: a host, optionally with a path.
-type Registry struct{ Prefix, Username, Password string }
+type Registry struct{ Prefix, URL, Username, Password string }
 
 // Build limits one builder container.
 type Build struct {
@@ -198,6 +198,7 @@ func LoadControl() (Control, error) {
 	}
 	c.Registry = Registry{
 		Prefix:   strings.Trim(strings.ToLower(optional("HARBOUR_REGISTRY", "")), "/"),
+		URL:      optional("HARBOUR_REGISTRY_URL", ""),
 		Username: optional("HARBOUR_REGISTRY_USERNAME", ""),
 		Password: optional("HARBOUR_REGISTRY_PASSWORD", ""),
 	}

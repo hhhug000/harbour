@@ -94,6 +94,13 @@ func parse(in Settings) (*Current, error) {
 	if strings.Contains(b.Registry, "://") || strings.ContainsAny(b.Registry, " @") {
 		return nil, errors.New("the registry must be a host with an optional path, without https://")
 	}
+	if b.RegistryURL = strings.TrimSpace(b.RegistryURL); b.RegistryURL != "" {
+		u, err := config.ParseBaseURL(b.RegistryURL)
+		if err != nil {
+			return nil, fmt.Errorf("the registry's internal address %w", err)
+		}
+		b.RegistryURL = u.String()
+	}
 	b.AllowPrivate = trimAll(b.AllowPrivate)
 	if c.AllowPrivate, err = config.ParsePrefixes(b.AllowPrivate); err != nil {
 		return nil, fmt.Errorf("private git servers: %w", err)
@@ -109,6 +116,7 @@ func parse(in Settings) (*Current, error) {
 		between("build CPU", b.CPUMillis, 100, 256_000),
 		between("build processes", b.PIDs, 64, 1<<20),
 		between("build timeout", b.TimeoutMinutes, 1, 1440),
+		between("versions to keep", b.KeepVersions, 1, 1000),
 		between("upload size", b.MaxUploadMB, 1, 10_240),
 		between("source size", b.MaxSourceMB, 1, 102_400),
 		between("source files", b.MaxSourceFiles, 1, 5_000_000),
